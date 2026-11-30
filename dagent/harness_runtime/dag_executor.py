@@ -29,7 +29,7 @@ from dagent.harness_runtime.capability_executor import (
     CapabilityExecutor,
 )
 from dagent.harness_runtime.result_storage import (
-    normalize_capability_result, ResultStorageError,
+    normalize_capability_result_async, ResultStorageError,
 )
 from dagent.capabilities.tools.runtime_paths import RuntimePaths
 from dagent.harness_runtime.static_agent_review import (
@@ -493,7 +493,7 @@ class DAGExecutor:
                     on_event=node_event_emitter,
                 ),
             )
-            normalized = normalize_capability_result(
+            normalized = await normalize_capability_result_async(
                 capability_result,
                 workspace_path=self.workspace_path or self.capability_workspace_root,
                 runtime_directory=self.runtime_directory,
@@ -657,7 +657,7 @@ class DAGExecutor:
                                 on_event=emitter,
                             ),
                         )
-                        normalized = normalize_capability_result(
+                        normalized = await normalize_capability_result_async(
                             result,
                             workspace_path=self.workspace_path or self.capability_workspace_root,
                             runtime_directory=self.runtime_directory,

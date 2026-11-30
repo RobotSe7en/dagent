@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dagent.schemas.images import ImageInputPolicy
+from dagent.schemas.images import ImageInputPolicy, ImageModelPolicy
 
 import hashlib
 import json
@@ -106,7 +106,7 @@ class ResolvedRunPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[9] = 9
+    schema_version: Literal[9, 10] = 9
     runtime_kind: RunStateKind
     tool_profile: AgentProfile
     planner_profile: AgentProfile
@@ -125,6 +125,7 @@ class ResolvedRunPlan(BaseModel):
     context_policy: ContextPolicy = Field(default_factory=ContextPolicy)
     result_storage_policy: ResultStoragePolicy = Field(default_factory=ResultStoragePolicy)
     image_input_policy: ImageInputPolicy | None = None
+    image_model_policy: ImageModelPolicy | None = None
     runtime_directory: str
     context_window_tokens: int = Field(default=DEFAULT_CONTEXT_WINDOW_TOKENS, ge=1024)
     max_output_tokens: int | None = Field(default=None, ge=1)
@@ -229,6 +230,8 @@ class ResolvedRunPlan(BaseModel):
         payload = serializer(self)
         if self.image_input_policy is None:
             payload.pop("image_input_policy", None)
+        if self.image_model_policy is None:
+            payload.pop("image_model_policy", None)
         if self.response_retries == 0:
             payload.pop("response_retries", None)
         if self.max_tool_concurrency == 1:
@@ -414,7 +417,7 @@ class RunState(BaseModel):
     _terminal_error: RunTraceError | None = PrivateAttr(default=None)
     _checkpoint_eligible: bool = PrivateAttr(default=True)
 
-    schema_version: Literal[6] = 6
+    schema_version: Literal[6, 7] = 6
     run_id: str
     kind: RunStateKind
     status: LoopStatus
@@ -438,6 +441,25 @@ class RunState(BaseModel):
     dag_boundary_approved_version: int | None = None
     static_agent_continuation: _StaticDagAgentContinuation | None = None
     input_artifact_files: tuple[ArtifactFileManifest, ...] = ()
+
+    @property
+    def has_images(self) -> bool:
+        from dagent.schemas.conversation import item_images
+        if self.static_agent_continuation is not None and self.static_agent_continuation.agent_state.has_images:
+            return True
+        for conversation in (self.conversation, self.model_thread):
+            if conversation is not None and (conversation.schema_version == 6
+                    or (conversation.summary is not None and conversation.summary.images)
+                    or any(item_images(item) for item in conversation.items)):
+                return True
+        nodes = [self.trace.root] if self.trace is not None else []
+        while nodes:
+            node = nodes.pop()
+            execution = node.capability_execution
+            if execution is not None and execution.result is not None and execution.result.images:
+                return True
+            nodes.extend(node.children)
+        return False
 
     @model_validator(mode="after")
     def validate_input_artifact_files(self) -> "RunState":
@@ -473,7 +495,7 @@ class RunCheckpoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[9] = 9
+    schema_version: Literal[9, 10] = 9
     state: RunState
     plan: ResolvedRunPlan
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
@@ -495,12 +517,28 @@ class RunCheckpoint(BaseModel):
             if call.invocation is not None and call.approved is not False
         )
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_visual_review(cls, value):
+        if isinstance(value, dict) and value.get("schema_version", 9) == 9:
+            state = value.get("state") or {}
+            if isinstance(state, dict) and state.get("status") == "awaiting_review":
+                conversations = (state.get("conversation"), state.get("model_thread"))
+                visual = any(isinstance(c, dict) and c.get("schema_version") == 5 for c in conversations)
+                if not visual and {"run_id", "kind", "status"} <= state.keys():
+                    visual = RunState.model_validate(state).has_images
+                if visual:
+                    from dagent.capabilities.images import ImageCheckpointUpgradeRequired
+                    raise ImageCheckpointUpgradeRequired(
+                        "v5 visual review checkpoints cannot be resumed in 0.11.6; ordinary conversations can continue in a new run.")
+        return value
+
     @model_validator(mode="after")
     def validate_checkpoint_consistency(self) -> "RunCheckpoint":
         self.plan.validate_fingerprint()
         if self.schema_version != self.plan.schema_version:
             raise ValueError("Checkpoint schema version does not match the resolved run plan.")
-        expected_state_version = 6
+        expected_state_version = 7 if self.schema_version == 10 else 6
         if self.state.schema_version != expected_state_version:
             raise ValueError(
                 f"Checkpoint V{self.schema_version} requires RunState V{expected_state_version}."

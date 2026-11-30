@@ -8,6 +8,7 @@ credentials.
 
 Image input examples ([English](../docs/en/images.md), [简体中文](../docs/zh-CN/images.md)):
 
+- `image_processing.py`: configure runtime image sizing, reuse variants and inspect actual request evidence ([English](../docs/en/image-processing-and-budgets.md), [简体中文](../docs/zh-CN/image-processing-and-budgets.md)).
 - `image_uploads.py`: explicitly mark uploaded images as visual inputs.
 - `image_history.py`: continue twenty image turns, summarize older visual history and retain snapshot references.
 - `image_reading.py`: inspect an existing workspace file with the default `tool.read_image` tool.

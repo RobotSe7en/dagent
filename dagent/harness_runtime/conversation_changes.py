@@ -21,7 +21,7 @@ from dagent.schemas.conversation_changes import (
     ConversationCompactionStateReplacement, ConversationContextChange,
     ConversationItemPlacement, ConversationMessageChange, ConversationMessageOrigin,
     ConversationObservation, ConversationResourceReady, ConversationSummaryReplacement,
-    ConversationResponseObservation, ConversationToolObservation,
+    ConversationResponseObservation, ConversationToolObservation, ConversationModelCallObservation,
 )
 from dagent.schemas.results import ExecutionUsage, LoopStatus
 from dagent.schemas.retention import ResultRetention
@@ -209,7 +209,9 @@ class ConversationChangePublisher:
                 terminal_error = RunTraceError(code="SdkRunFailed", message="SDK run failed.")
             self.delivery.sequence += 1
             batch = ConversationChangeBatch(
-                schema_version=2,
+                schema_version=(3 if (after is not None and after.schema_version == 6)
+                    or any(isinstance(o, ConversationModelCallObservation) for o in observations)
+                    or (result is not None and result.plan is not None and result.plan.schema_version == 10) else 2),
                 conversation_schema_version=after.schema_version if after else None,
                 batch_id=f"{self.delivery_id}:{self.delivery.sequence}", delivery_id=self.delivery_id,
                 sequence=self.delivery.sequence, conversation_id=after.id if after else None,
@@ -471,3 +473,13 @@ def repair_open_tool_group(state: ConversationState) -> ConversationState:
     removed = {assistant.id, *(item.id for item in results)}
     return state.model_copy(update={"items": tuple(item for item in state.items if item.id not in removed),
                                     "revision": state.revision + 1})
+
+
+async def publish_model_call(call_id, prepared, status, error=None):
+    scope = current_changes()
+    if scope is None or not scope.publisher.run_id or prepared is None or prepared.metadata.request_images is None:
+        return
+    observation = ConversationModelCallObservation(call_id=call_id, origin=scope.origin,
+        status=status, request_fingerprint=prepared.fingerprint, model_call=prepared.metadata,
+        error_type=type(error).__name__ if error is not None else None)
+    await scope.publisher.publish(observations=(observation,))

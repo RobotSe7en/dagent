@@ -18,6 +18,12 @@ import dagent
 图片能力：`ImageData`、`ImageReference`、`ImageInputPolicy`、`ImageInputError`、
 `ArtifactUpload.model_input` 和默认的 `tool.read_image` capability，参见[图片输入](images.md)。
 
+0.11.6 新增根导出的 `ImageNormalizationPolicy`、`ImageRequestPolicy`，以及
+`ImageDecodeError`、`ImageSnapshotError`、`ImageRequestLimitExceeded`、
+`ImageCheckpointUpgradeRequired`。`dagent.providers` 导出 `ImageModelPolicy`、
+`ImageTokenRule`、`ImageTokenEstimate`，证据类型位于 `dagent.schemas.images`。
+详见[图片处理与预算](image-processing-and-budgets.md)。
+
 ## 常用入口
 
 | 任务 | 从这里开始 |

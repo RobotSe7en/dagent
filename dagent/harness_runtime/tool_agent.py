@@ -98,7 +98,7 @@ from dagent.schemas import (
 from dagent.state import PromptBuilder, PromptRequest
 from dagent.state.prompt_builder import PromptSkill
 from dagent.harness_runtime.context import ContextAssembler, PreparedModelContext
-from dagent.harness_runtime.result_storage import normalize_capability_result, ResultStore, ResultStorageError
+from dagent.harness_runtime.result_storage import normalize_capability_result_async, ResultStore, ResultStorageError
 from dagent.harness_runtime.result_projection import ResultBudgetExceeded, read_file_available
 from dagent.schemas.retention import ResultRetention
 from dagent.schemas.context import ContextWindowExceeded
@@ -251,6 +251,8 @@ class ToolAgent:
                 loop.provider, "model_context_window_tokens", None,
             ),
             request_token_counter=getattr(loop.provider, "count_tokens", None),
+            image_model_policy=getattr(loop.provider, "image_policy", None),
+            image_token_estimator=getattr(loop.provider, "estimate_image_tokens", None),
             request_reasoning_field=getattr(
                 loop.provider,
                 "context_reasoning_field",
@@ -873,7 +875,7 @@ class ToolAgentLoop:
                     content = _tool_content(result)
                 if result is not None:
                     try:
-                        normalized = normalize_capability_result(
+                        normalized = await normalize_capability_result_async(
                             result, workspace_path=workspace, runtime_directory=self.runtime_directory,
                             policy=result_storage_policy, on_event=on_event, result_files=result_files,
                         )
@@ -884,7 +886,7 @@ class ToolAgentLoop:
                             "artifacts": [artifact for artifact in result.artifacts if artifact.get("type") != "image"],
                             "status": "failed", "error": str(exc), "stop_reason": "ImageInputError",
                         })
-                        normalized = normalize_capability_result(
+                        normalized = await normalize_capability_result_async(
                             result, workspace_path=workspace, runtime_directory=self.runtime_directory,
                             policy=result_storage_policy, on_event=on_event, result_files=result_files,
                         )
@@ -1425,6 +1427,13 @@ class ToolAgentLoop:
             summary_output_limit, source_limit = context_assembler.compaction_limits(
                 max_tokens
             )
+            if source_images(items):
+                from dagent.harness_runtime.images import project_images
+                import math
+                visual_tokens = sum(image.estimated_tokens for image in project_images(source_images(items)))
+                source_limit = min(source_limit, max(1, math.floor(
+                    (context_assembler.context_window_tokens - summary_output_limit)
+                    / (1 + context_policy.token_safety_margin)) - visual_tokens - 256))
             source, source_truncated = context_assembler.truncate_text(
                 compaction_source(previous, items),
                 max_tokens=source_limit,
@@ -1440,7 +1449,7 @@ class ToolAgentLoop:
             prepared = await context_assembler.prepare(
                 system_message=system_message,
                 conversation=ConversationState(
-                    schema_version=5 if source_images(items) else 4,
+                    schema_version=6 if source_images(items) else 4,
                     items=(
                         UserMessage(
                             content=source,
@@ -1458,6 +1467,7 @@ class ToolAgentLoop:
 
             response = await self._chat(
                 prepared.request, run_id=run_id, step=0, on_token=None, on_event=None, observer=observer,
+                prepared_call=prepared.prepared_call,
             )
             raw_content = response.content.strip()
             if not raw_content:

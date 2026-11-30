@@ -221,6 +221,11 @@ provider = dagent.Provider(
 请按其文档显式配置字段。响应解析会接受常见的两种输出字段名，并统一保存到
 `AssistantMessage.reasoning`。
 
+0.11.6 通过 `Provider.image_policy`（`ImageModelPolicy`）和 Runner 配置图片
+归一化与请求默认值。缺少图片精确计数时，`cache_aware` 同样使用明确标记的视觉估算；
+仅计数端点不支持不会阻止视觉生成。畸形计数响应与显式计数传输失败仍报错。
+详见[图片处理与预算](image-processing-and-budgets.md)。
+
 `token_counting="auto"` 会在 vLLM 声明能力时使用 `/tokenize`，请求包含 messages
 和 tool schemas。精确计数不可用时发出 warning，并使用确定性启发式估算；`"vllm"`
 会让 tokenize 失败显式报错，`"heuristic"` 则不为 token 计数做探测。探测得到的

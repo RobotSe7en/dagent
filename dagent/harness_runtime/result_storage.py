@@ -5,6 +5,7 @@ from __future__ import annotations
 from dagent.harness_runtime.conversation_changes import note_resource
 
 import base64
+import asyncio
 import hashlib
 import json
 import mimetypes
@@ -351,6 +352,7 @@ def normalize_capability_result(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     result_files: bool = True,
     detach_value: bool = True,
+    _image_snapshots: tuple[ImageReference, ...] | None = None,
 ) -> NormalizedCapabilityResult:
     """Return a checkpoint-safe result plus model/audit content references.
 
@@ -416,11 +418,14 @@ def normalize_capability_result(
     image_artifacts = {}
     for image_index, image in enumerate(result.images):
         try:
-            snapshot = save_image(image, workspace)
+            snapshot = (_image_snapshots[image_index] if _image_snapshots is not None
+                        else save_image(image, workspace))
         except OSError as exc:
             raise ResultStorageError(result, f"images[{image_index}]", exc) from exc
         normalized_images.append(snapshot)
         references.append(snapshot.reference)
+        if snapshot.source is not None and snapshot.source.reference != snapshot.reference:
+            references.append(snapshot.source.reference)
         if isinstance(image, ImageData):
             image_artifacts[image.data] = snapshot.reference
     normalized_artifacts: list[dict[str, Any]] = []
@@ -700,3 +705,16 @@ def _head_tail_preview(text: str, *, limit: int = 8192) -> str:
 
 
 __all__ = ["NormalizedCapabilityResult", "normalize_capability_result"]
+
+
+async def normalize_capability_result_async(result: CapabilityResult, **kwargs) -> NormalizedCapabilityResult:
+    snapshots = None
+    if result.images:
+        workspace = kwargs["workspace_path"]
+        def admit():
+            try:
+                return tuple(save_image(image, workspace) for image in result.images)
+            except OSError as exc:
+                raise ResultStorageError(result, "images", exc) from exc
+        snapshots = await asyncio.to_thread(admit)
+    return normalize_capability_result(result, _image_snapshots=snapshots, **kwargs)

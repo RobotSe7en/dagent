@@ -8,14 +8,18 @@ import json
 import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
-from contextlib import aclosing, contextmanager, suppress
+from contextlib import aclosing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from dagent.schemas.images import ImageInputPolicy
-from dagent.capabilities.images import image_policy_context, configured_image_policy
+from dagent.schemas.images import ImageInputPolicy, ImageModelPolicy
+from dagent.capabilities.images import (
+    image_policy_context, configured_image_policy, current_image_policy,
+    effective_image_model_policy, frozen_image_model_policy_context,
+)
+from dagent.capabilities.image_store import ImageStore, image_store_context, image_resource_context
 
 from dagent.agent import AutoAgent, CapabilityRef, DagAgent, ToolAgent, validate_agent_name
 from dagent.capabilities import CapabilityToolAdapter, CapabilityToolset, create_default_capability_catalog
@@ -225,6 +229,7 @@ class Runner:
         self._mcp_stdio_stderr = validate_mcp_stdio_stderr(mcp_stdio_stderr)
         self.result_storage_policy = result_storage_policy or ResultStoragePolicy()
         self.image_input_policy = image_input_policy
+        self._image_stores: dict[str, ImageStore] = {}
         self.context_observability = context_observability
         self.extra_system_prompt = extra_system_prompt
         if planner_frontend not in {"typed_spec", "sdk_builder"}:
@@ -950,9 +955,18 @@ class Runner:
         runtime_directory: str | None = None,
         runtime_workspaces: tuple[Path, ...] = (),
         image_input_policy: ImageInputPolicy | None | object = _INHERIT_IMAGE_POLICY,
+        image_model_policy: ImageModelPolicy | None | object = _INHERIT_IMAGE_POLICY,
     ) -> Iterator[None]:
         directory = self._runtime.runtime_directory if runtime_directory is None else runtime_directory
+        effective_image_policy = (self.image_input_policy if image_input_policy is _INHERIT_IMAGE_POLICY
+                                  else cast(ImageInputPolicy | None, image_input_policy)) or ImageInputPolicy()
+        key = effective_image_policy.model_dump_json()
+        store = self._image_stores.setdefault(key, ImageStore(effective_image_policy))
+        from dagent.harness_runtime.conversation_changes import note_resource
         with (
+            image_store_context(store), image_resource_context(note_resource),
+            (nullcontext() if image_model_policy is _INHERIT_IMAGE_POLICY
+             else frozen_image_model_policy_context(cast(ImageModelPolicy | None, image_model_policy))),
             runtime_storage_context(directory),
             image_policy_context(self.image_input_policy if image_input_policy is _INHERIT_IMAGE_POLICY
                                  else cast(ImageInputPolicy | None, image_input_policy)),
@@ -1920,8 +1934,9 @@ class Runner:
     ) -> RunResult:
         capability_ids = tuple(sorted(capability_ids))
         skill_ids = tuple(sorted(skill_ids))
+        visual_run = result.state.has_images
         state = result.state.model_copy(update={
-            "schema_version": 6,
+            "schema_version": 7 if visual_run else 6,
             "review_level": review_level,
             "dynamic_adjust": dynamic_adjust,
             "planner_frontend": runtime.dag_agent.loop.planner_frontend,
@@ -1945,7 +1960,7 @@ class Runner:
             else runtime.tool_agent.context_assembler
         )
         plan = ResolvedRunPlan(
-            schema_version=9,
+            schema_version=10 if visual_run else 9,
             runtime_kind=state.kind,
             tool_profile=runtime.tool_agent.profile.model_copy(deep=True),
             planner_profile=runtime.dag_agent.profile.model_copy(deep=True),
@@ -1977,7 +1992,8 @@ class Runner:
             planner_skill=runtime.dag_agent.loop.planner_skill,
             context_policy=runtime.tool_agent.context_policy,
             result_storage_policy=runtime.tool_agent.result_storage_policy,
-            image_input_policy=configured_image_policy(),
+            image_input_policy=current_image_policy() if visual_run else configured_image_policy(),
+            image_model_policy=effective_image_model_policy(context_assembler.image_model_policy) if visual_run else None,
             runtime_directory=runtime.runtime_directory,
             context_window_tokens=context_window_snapshot or context_assembler.context_window_tokens,
             max_output_tokens=context_assembler.max_output_tokens,
@@ -2532,6 +2548,7 @@ class Runner:
                     skill_names=plan.skill_ids,
                     runtime_directory=plan.runtime_directory,
                     image_input_policy=plan.image_input_policy,
+                    image_model_policy=plan.image_model_policy if plan.schema_version == 10 else _INHERIT_IMAGE_POLICY,
                     runtime_workspaces=(Path(resume_state.workspace_path),) if resume_state.workspace_path else (),
                 ),
                 execution_usage_scope(usage_tracker),
@@ -3067,6 +3084,8 @@ def _assemble_runtime(
             ),
             max_output_tokens=resolved_max_output_tokens,
             request_token_counter=getattr(provider, "count_tokens", None),
+            image_model_policy=getattr(provider, "image_policy", None),
+            image_token_estimator=getattr(provider, "estimate_image_tokens", None),
             request_preparer=getattr(provider, "prepare_call", None),
             prepared_token_counter=getattr(provider, "count_prepared", None),
             request_reasoning_field=getattr(
@@ -3102,7 +3121,11 @@ def _assemble_runtime(
                 provider, "model_context_window_tokens", None,
             ),
             max_output_tokens=resolved_max_output_tokens,
+            request_preparer=getattr(provider, "prepare_call", None),
+            prepared_token_counter=getattr(provider, "count_prepared", None),
             request_token_counter=getattr(provider, "count_tokens", None),
+            image_model_policy=getattr(provider, "image_policy", None),
+            image_token_estimator=getattr(provider, "estimate_image_tokens", None),
             request_reasoning_field=getattr(
                 provider,
                 "context_reasoning_field",

@@ -1,5 +1,11 @@
 # 通过流式批次持久化 ToolLoop 会话
 
+**0.11.6 起**，视觉会话使用 batch V3 / conversation V6，新增
+`observations[].type="model_call"`（`ConversationModelCallObservation`），含 prepared、
+started、completed、failed、cancelled 状态。持久化 `model_call.request_images` 清单
+及全部图片资源，实际请求预览使用该清单。prepared 观察与资源发送前完成 ACK，摘要
+同样适用；纯文本 batch 仍为 V2。参见[图片证据与迁移](image-processing-and-budgets.md)。
+
 显式图片输入、工具返回、预算与快照恢复参见[图片输入](images.md)。
 
 显式启用的[用户交互](user-interactions.md)作为原 invocation 的普通工具结果返回。

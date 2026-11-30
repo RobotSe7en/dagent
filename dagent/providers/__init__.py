@@ -21,8 +21,10 @@ from dagent.providers.openai_compatible import (
 )
 
 from dagent.providers.model_io import ModelRequest, PreparedModelCall
+from dagent.schemas.images import ImageModelPolicy, ImageTokenRule, ImageTokenEstimate
 
 __all__ = [
+    "ImageModelPolicy", "ImageTokenRule", "ImageTokenEstimate",
     "ModelRequest",
     "PreparedModelCall",
     "ProviderReprepareRequired",

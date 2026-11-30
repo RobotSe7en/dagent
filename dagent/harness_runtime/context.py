@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from dagent.capabilities.workspace import workspace_context
 from dagent.harness_runtime.images import project_images, source_images, merge_image_references
-from dagent.capabilities.images import ImageInputError, current_image_policy, image_limit_reason
+from dagent.capabilities.images import ImageInputError, image_limit_reason, image_model_policy_context
+from dagent.schemas.images import ImageModelPolicy
+from dagent.providers.image_budget import validate_prepared_image_selection, complete_input_count, assess_image_call, estimated_payload_tokens
 from dagent.providers.model_io import validate_request_images, request_image_limit_reason
-from dagent.harness_runtime.conversation_changes import flush_resources
+from dagent.harness_runtime.conversation_changes import flush_resources, note_resource
+from dagent.capabilities.image_store import image_resource_context
 from dagent.harness_runtime.stream_delivery import PersistenceDeliveryError
 
 import json
+import asyncio
 import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -250,6 +254,8 @@ class ContextAssembler:
         request_reasoning_field: RequestReasoningField | None = None,
         request_preparer: Callable[..., Awaitable[Any]] | None = None,
         prepared_token_counter: Callable[..., Awaitable[ModelTokenCount | None]] | None = None,
+        image_model_policy: ImageModelPolicy | None = None,
+        image_token_estimator: Callable | None = None,
     ) -> None:
         if context_window_tokens is not None and context_window_tokens < 1024:
             raise ValueError("context_window_tokens must be at least 1024.")
@@ -280,6 +286,9 @@ class ContextAssembler:
         self.request_reasoning_field = request_reasoning_field
         self.request_preparer = request_preparer
         self.prepared_token_counter = prepared_token_counter
+        self.image_model_policy = image_model_policy
+        self.image_token_estimator = image_token_estimator
+        self._visual_call = None
         self.estimator = "custom" if token_counter is not None else "heuristic"
 
     async def prepare(
@@ -310,7 +319,17 @@ class ContextAssembler:
         ``tools``.
         """
 
-        with workspace_context(result_store.workspace if result_store is not None else None):
+        with (workspace_context(result_store.workspace if result_store is not None else None),
+              image_model_policy_context(self.image_model_policy, self.image_token_estimator), image_resource_context(note_resource)):
+            self._visual_call = None
+            from dagent.capabilities.image_store import was_image_upgraded
+            upgraded_images = conversation.schema_version == 5 or was_image_upgraded(conversation.id)
+            self._image_upgraded = upgraded_images
+            if conversation.schema_version == 5:
+                from dagent.harness_runtime.images import upgrade_image_conversation
+                from dagent.capabilities.workspace import current_workspace_root
+                conversation = await asyncio.to_thread(upgrade_image_conversation, conversation,
+                                                       current_workspace_root("."))
             if (result_store is not None and conversation.summary is not None
                     and conversation.summary.images and conversation.summary.image_manifest is None):
                 conversation = conversation.model_copy(update={
@@ -339,6 +358,12 @@ class ContextAssembler:
                 configured=self.max_output_tokens,
                 requested=max_output_tokens,
             )
+
+            automatic_visual_output = request_max_output_tokens is None and bool(
+                source_images(working.items) or (working.summary and working.summary.images))
+            if automatic_visual_output:
+                from dagent.providers.model_io import _automatic_output_limit
+                request_max_output_tokens = _automatic_output_limit(self.context_window_tokens)
 
             files = read_file_available(tools) and (result_store is None or result_store.files_readable())
             overflow = result_overflow or ("file" if files else "truncate")
@@ -392,7 +417,7 @@ class ContextAssembler:
 
             async def project() -> tuple[ModelRequest, _ProjectionUsage, int, ModelTokenCount | None]:
                 nonlocal image_overflow
-                request, projection = self._project(
+                request, projection = await asyncio.to_thread(self._project,
                     system_message=system_message,
                     conversation=working,
                     tools=tools,
@@ -414,6 +439,8 @@ class ContextAssembler:
                     exact_count = None
                 else:
                     estimate, exact_count = await self._safe_estimate(request, policy, stream=stream)
+                    if self._visual_call is not None and request_image_count(request):
+                        request = self._visual_call.request
                 return request, projection, estimate, exact_count
 
             request, projection, estimate, exact_count = await project()
@@ -424,6 +451,11 @@ class ContextAssembler:
                 discovered=self.server_max_model_len or self.model_context_window_tokens,
             )
             self.context_window_tokens = context_window_tokens
+            if automatic_visual_output:
+                from dagent.providers.model_io import _automatic_output_limit
+                if request_max_output_tokens != _automatic_output_limit(context_window_tokens):
+                    request_max_output_tokens = _automatic_output_limit(context_window_tokens)
+                    request, projection, estimate, exact_count = await project()
             if (
                 request_max_output_tokens is not None
                 and request_max_output_tokens >= context_window_tokens
@@ -560,9 +592,11 @@ class ContextAssembler:
                 compaction_trigger_tokens=trigger,
                 compaction_retain_tokens=retain,
                 estimated_input_tokens=estimate,
-                count_precision=(("tokenized_estimate" if exact_count is not None else "estimated")
+                count_precision=(("exact" if exact_count is not None else "estimated")
                                  if request_image_count(request) else None),
                 image_count=request_image_count(request),
+                image_pipeline_upgraded=upgraded_images,
+                prefix_break_reason="image_pipeline_upgrade" if upgraded_images else None,
                 estimated_image_tokens=sum(image.estimated_tokens for item in request.items for image in getattr(item, "images", ())),
                 system_tokens=self.token_counter.count_text(str(system_message.get("content") or "")),
                 schema_tokens=self.token_counter.count_text(
@@ -612,6 +646,9 @@ class ContextAssembler:
                 request=request,
                 conversation=working,
                 usage=usage,
+                prepared_call=(assess_image_call(self._visual_call, input_tokens=estimate,
+                    window=context_window_tokens, margin=policy.token_safety_margin, count=exact_count)
+                    if request_image_count(request) and self._visual_call is not None else None),
             )
 
     async def _safe_estimate(
@@ -621,6 +658,23 @@ class ContextAssembler:
         *,
         stream: bool,
     ) -> tuple[int, ModelTokenCount | None]:
+        if request_image_count(request) and self.request_preparer is not None:
+            from dagent.harness_runtime.model_observation import count_prepared_call
+            call = await self.request_preparer(request, stream=stream)
+            count = None
+            if self.prepared_token_counter is not None:
+                call, count = await count_prepared_call(call, counter=self.prepared_token_counter,
+                    reprepare=lambda: self.request_preparer(request, stream=stream))
+            validate_prepared_image_selection(request, call)
+            self._visual_call = call
+            if count is not None and count.max_model_len is not None:
+                self.server_max_model_len = (min(self.server_max_model_len, count.max_model_len)
+                    if self.server_max_model_len is not None else count.max_model_len)
+            covered = complete_input_count(call.request, count)
+            if covered is not None:
+                return covered.count, covered
+            return math.ceil(estimated_payload_tokens(call, self.token_counter)
+                             * (1 + policy.token_safety_margin)), None
         reasoning_field = (
             await self.request_reasoning_field(request, stream)
             if self.request_reasoning_field is not None
@@ -632,7 +686,7 @@ class ContextAssembler:
             else None
         )
         image_count = request_image_count(request)
-        if image_count and exact_count is not None and exact_count.includes_image_tokens is not True:
+        if image_count and exact_count is not None and complete_input_count(request, exact_count) is None:
             # The count may cover text only; the independently discovered window
             # is still authoritative when visual tokens use a local estimate.
             if exact_count.max_model_len is not None:
@@ -695,7 +749,7 @@ class ContextAssembler:
                 raise RuntimeError("No model compactor is configured.")
             summary = conversation.summary
             for batch in _visual_compaction_batches(summarized, self, summary_limit, policy,
-                                                     previous=conversation.summary):
+                                                     previous=conversation.summary, workspace=result_store.workspace if result_store else None):
                 summary = await compact(summary, batch, summary_limit)
             assert summary is not None
             method = "model"
@@ -960,7 +1014,7 @@ def _compaction_prefix(
     return items[:retained_start]
 
 
-def _conversation_item_tokens(item: ConversationItem, counter: TokenCounter) -> int:
+def _conversation_item_tokens(item: ConversationItem, counter: TokenCounter, *, workspace=None) -> int:
     if isinstance(item, UserMessage):
         value: Any = {"role": "user", "content": user_content_for_model(item)}
     elif isinstance(item, AssistantMessage):
@@ -979,7 +1033,7 @@ def _conversation_item_tokens(item: ConversationItem, counter: TokenCounter) -> 
             "content": stored_content_text(item.content),
         }
     images = source_images((item,))
-    visual_tokens = len(images) * current_image_policy().estimated_tokens_per_image if images else 0
+    visual_tokens = sum(image.estimated_tokens for image in project_images(images, workspace))
     return visual_tokens + counter.count_text(
         json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     )
@@ -987,7 +1041,7 @@ def _conversation_item_tokens(item: ConversationItem, counter: TokenCounter) -> 
 
 def _visual_compaction_batches(
     items: tuple[ConversationItem, ...], assembler: ContextAssembler, summary_limit: int,
-    policy: ContextPolicy, *, previous: ContextSummary | None,
+    policy: ContextPolicy, *, previous: ContextSummary | None, workspace=None,
 ) -> tuple[tuple[ConversationItem, ...], ...]:
     """Bound visual summary sources without splitting an atomic tool exchange."""
 
@@ -1004,10 +1058,11 @@ def _visual_compaction_batches(
     images: tuple[ImageReference, ...] = ()
     for left, right in _atomic_groups(items, start=0, end=len(items)):
         group = items[left:right]
-        group_tokens = sum(_conversation_item_tokens(item, assembler.token_counter) for item in group)
+        group_tokens = sum(_conversation_item_tokens(item, assembler.token_counter, workspace=workspace) for item in group)
         group_images = source_images(group)
         combined_images = images + group_images
-        overflow = image_limit_reason(len(combined_images), sum(image.reference.byte_length for image in combined_images))
+        overflow = image_limit_reason(len(combined_images), sum(
+            image.variant.image.reference.byte_length for image in project_images(combined_images, workspace)))
         if left > start and (tokens + group_tokens > source_limit or overflow):
             batches.append(items[start:left])
             start, tokens, images = left, 0, ()

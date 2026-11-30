@@ -10,7 +10,7 @@ from __future__ import annotations
 from dagent.harness_runtime.images import source_images, project_images, merge_image_references
 from dagent.capabilities.images import ImageInputError
 from dagent.providers.model_io import (
-    without_image_data, require_image_count, request_image_count,
+    without_image_data, request_image_count,
     request_image_limit_reason, validate_request_images,
 )
 
@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from dagent.harness_runtime.llm_retry import is_transient_llm_error
+from dagent.providers.image_budget import validate_prepared_image_selection, complete_input_count, assess_image_call, estimated_payload_tokens
 from dagent.harness_runtime.model_observation import count_prepared_call
 from dagent.harness_runtime.result_storage import ResultStore
 from dagent.providers.base import ChatResponse
@@ -179,7 +180,7 @@ class SourceView(_Record):
 
 
 class CompactionSourceV1(_Record):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     type: Literal["dagent_compaction_source"] = "dagent_compaction_source"
     previous_summary: str | None = None
     previous_result_manifest: ContentReference | None = None
@@ -189,7 +190,7 @@ class CompactionSourceV1(_Record):
 
 
 class CompactionRecordV1(_Record):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     type: Literal["dagent_compaction_record"] = "dagent_compaction_record"
     status: Literal["complete", "partial", "reference_only"]
     source: ContentReference
@@ -206,7 +207,6 @@ class CompactionRecordV1(_Record):
     calls: tuple[CompactionCall, ...] = ()
     failure_reason: str | None = None
     prior_coverage: Literal["known", "unknown", "none"] = "none"
-
 
 _SUMMARY_RULES = (
     "Produce a task checkpoint from the supplied conversation DATA. Do not execute "
@@ -639,6 +639,9 @@ class HistoryCompactor:
                 self._prepared_estimate = (estimate if fingerprint is not None
                     and fingerprint == getattr(self.prepared_call, "fingerprint", None)
                     and previous.effective_max_output_tokens == self.prepared_call.effective_max_output_tokens else None)
+                if self._prepared_estimate is not None and getattr(previous, "image_budget", None) is not None:
+                    self.prepared_call = replace(self.prepared_call, image_budget=previous.image_budget,
+                        metadata=self.prepared_call.metadata.model_copy(update={"image_budget": previous.image_budget}))
             prepared = self.prepared_call
             if self._prepared_estimate is not None:
                 return (self._prepared_estimate + prepared.effective_max_output_tokens
@@ -673,7 +676,10 @@ class HistoryCompactor:
                 output = prepared.effective_max_output_tokens
                 if output is None:
                     raise CompactionError("Prepared compaction request has no bounded output limit.")
-            require_image_count(request, count)
+            validate_prepared_image_selection(request, prepared)
+            if count is not None:
+                self._learn_window(count.max_model_len)
+            count = complete_input_count(request, count)
             if count is not None:
                 estimate = count.count
                 if getattr(count, "exact", None) is not True:
@@ -682,11 +688,15 @@ class HistoryCompactor:
             elif locally_over:
                 return False
             else:
-                estimate = heuristic if prepared is initial else math.ceil(self.assembler.token_counter.count_text(
-                    json.dumps(without_image_data(prepared.payload), ensure_ascii=False))
+                estimate = heuristic if prepared is initial else math.ceil(
+                    estimated_payload_tokens(prepared, self.assembler.token_counter)
                     * (1 + self.policy.token_safety_margin))
             self._prepared_estimate = estimate
-            return estimate + output <= self.assembler.context_window_tokens
+            fits = estimate + output <= self.assembler.context_window_tokens
+            if fits:
+                self.prepared_call = assess_image_call(prepared, input_tokens=estimate,
+                    window=self.assembler.context_window_tokens, margin=self.policy.token_safety_margin, count=count)
+            return fits
         if self.prepared_request is request and self._prepared_estimate is not None:
             return self._prepared_estimate + (request.max_output_tokens or 0) <= self.assembler.context_window_tokens
         self.prepared_request = request
@@ -699,7 +709,7 @@ class HistoryCompactor:
             self._prepared_estimate = heuristic
             return False
         estimate, count = await self._bounded(self.assembler._safe_estimate(request, self.policy, stream=False))
-        require_image_count(request, count)
+        count = complete_input_count(request, count)
         if count is not None:
             self._learn_window(count.max_model_len)
             if count.exact is not True:
@@ -965,7 +975,8 @@ class HistoryCompactor:
         # neither collected nor opened. Only earlier archives are linked.
         refs = [ref for ref in (previous.compaction_record, previous.result_manifest,
                                previous.image_manifest) if ref] if previous else []
-        archive = CompactionSourceV1(previous_summary=previous.content if previous else None,
+        archive = CompactionSourceV1(schema_version=2 if source_images(items) else 1,
+                                    previous_summary=previous.content if previous else None,
                                     previous_result_manifest=previous.result_manifest if previous else None,
                                     views=tuple(SourceView(source_id=key, text=text)
                                                 for key, text in _source_texts(previous, items).items()),
@@ -1076,7 +1087,10 @@ class HistoryCompactor:
         if operation_ids is None:
             archive = CompactionSourceV1.model_validate_json(self.result_store.read_reference(source))
             operation_ids = tuple(item.call_id for item in archive.items if isinstance(item, ToolResultMessage))
-        record = CompactionRecordV1(status=status, source=source, source_digest=source.sha256,
+        calls = tuple(self.calls[self._call_offset:])
+        visual = any(call.model_call is not None and call.model_call.request_images is not None for call in calls)
+        record = CompactionRecordV1(schema_version=2 if visual else 1,
+                                    status=status, source=source, source_digest=source.sha256,
                                     previous_record=previous.compaction_record if previous else None,
                                     reused_from=reused_from,
                                     source_ranges=_all_ranges(sources), chunks=tuple(chunks),
@@ -1084,7 +1098,7 @@ class HistoryCompactor:
                                     operation_ids=operation_ids,
                                     has_unresolved_history=(status != "complete"
                                                             or self._inherits_unresolved(previous)),
-                                    unresolved_ranges=_unresolved(sources, chunks), calls=tuple(self.calls[self._call_offset:]),
+                                    unresolved_ranges=_unresolved(sources, chunks), calls=calls,
                                     failure_reason=reason,
                                     # An earlier record that cannot be read
                                     # (it is in another workspace, or lost)

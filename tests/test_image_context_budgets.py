@@ -27,11 +27,10 @@ from tests.test_reasoning_mapping import _endpoint
 @pytest.mark.asyncio
 async def test_uncovered_image_count_still_enforces_discovered_server_window(tmp_path):
     async with _endpoint(protocol="chat_completions", token_counting="vllm") as (provider, posts):
-        async def tokenize(path, body):
-            assert path == "/tokenize"
-            return {"count": 5000, "max_model_len": 4096}
+        async def count(call):
+            return ModelTokenCount(count=5000, max_model_len=4096, exact=False, includes_image_tokens=False)
 
-        provider._post_root_json = tokenize
+        provider.count_prepared = count
         with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
             with pytest.raises(dagent.ContextWindowExceeded) as failure:
                 await runner.run(dagent.ToolAgent(profile="conversation", capabilities=[]),
@@ -47,7 +46,8 @@ async def test_default_legacy_image_conversation_continues_past_fourteen_turns(t
     provider = MockProvider([ChatResponse(content="The image was analyzed.")] * 50)
     conversation = None
     compacted = 0
-    with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path,
+        image_input_policy=dagent.ImageInputPolicy(max_images_per_request=8))) as runner:
         for index in range(20):
             result = await runner.run(dagent.ToolAgent(profile="conversation", capabilities=[]),
                 input="Describe this image.", conversation=conversation, workspace_path=tmp_path,
@@ -69,7 +69,6 @@ def _limited_policy(limit, data):
     return dagent.ImageInputPolicy(
         max_images_per_request=2 if limit == "count" else 16,
         max_total_image_bytes=2 * len(data) if limit == "bytes" else 100 * 1024 * 1024,
-        estimated_tokens_per_image=64,
     )
 
 
@@ -278,7 +277,7 @@ async def test_strict_small_window_uses_exact_image_count_despite_large_estimate
             target = dagent.ToolAgent(profile="conversation", capabilities=[],
                 context=dagent.ContextPolicy(compaction_strategy=strategy))
             arguments = dict(input="Look.", input_uploads=[
-                dagent.ArtifactUpload("a.png", picture(), model_input="image")])
+                dagent.ArtifactUpload("a.png", picture(size=(2048, 2048)), model_input="image")])
             if stream:
                 events = [event async for event in runner.stream(target, **arguments)]
                 result = events[-1].data.result
@@ -286,6 +285,7 @@ async def test_strict_small_window_uses_exact_image_count_despite_large_estimate
                 result = await runner.run(target, **arguments)
     assert result.status == "completed" and counted
     assert result.context_usage[-1].estimated_input_tokens == 300
+    assert result.conversation.items[-1].model_call.image_budget.precision == "exact"
     assert len(posts) == 1
 
 

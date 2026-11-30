@@ -104,7 +104,7 @@ async def test_visual_reference_fallback_fails_and_preserves_sources(tmp_path, s
     compactor = HistoryCompactor(policy=policy, assembler=assembler, result_store=store,
         system_message={"content": "Help."}, tools=(READ_FILE,), read_available=True, chat=fail)
 
-    with image_policy_context(dagent.ImageInputPolicy(estimated_tokens_per_image=64)):
+    with image_policy_context(dagent.ImageInputPolicy()):
         with pytest.raises(ImageInputError, match="unsummarized images") as failure:
             if retry_failed_source:
                 await compactor.reference_fallback(None, conversation.items[:2], 256, reason="Earlier failure.")
