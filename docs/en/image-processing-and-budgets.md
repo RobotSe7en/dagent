@@ -45,8 +45,10 @@ same configuration.
 
 These are SDK resource defaults, not any model's advertised limits. Set stricter
 model constraints in `ImageModelPolicy.request`; optional `max_width` and
-`max_height` bound individual axes. Dimensions preserve aspect ratio, round down
-to positive integers and never enlarge small inputs. Encoded-byte limits can
+`max_height` bound individual axes. Dimensions preserve aspect ratio where integer
+sizes allow, round down to positive integers and never enlarge small inputs.
+Both normalization and request derivatives enforce `max_pixels` after clamping
+either dimension to one pixel. Encoded-byte limits can
 cause additional shrinking. Count/aggregate limits are enforced after eligible
 history compaction; irreducible input still fails.
 
@@ -78,6 +80,9 @@ an error; it is not silently replaced. Encoder upgrades can produce a new
 transformation identity. Old objects and manifests remain immutable.
 
 ## Count the actual derivative
+
+During `Runner.stream()` with `context_observability=True`, legacy visual summaries
+are prepared and dispatched in streaming mode.
 
 Generation and summary calls use this order, in all three compaction strategies
 and both streaming modes:

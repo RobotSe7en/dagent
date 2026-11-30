@@ -138,7 +138,7 @@ class ImageStore:
             with self._semaphore:
                 media_type, width, height = inspect_image(data, self.policy, image.media_type)
             source = self._blob(data, workspace, media_type, width, height)
-        descriptor = {"transform": "normalization-v1", "source": source.reference.sha256,
+        descriptor = {"transform": "normalization-v2", "source": source.reference.sha256,
             "policy": self.policy.normalization.model_dump(mode="json"), "encoder": _ENCODER,
             "color": "srgb-8bit", "orientation": "exif", "resample": "lanczos",
             "png_compress_level": 6, "shrink": [0.85, 0.95]}
@@ -152,7 +152,7 @@ class ImageStore:
             image = self.admit(image, workspace)
         data = self.read(image, workspace)
         policy_hash = fingerprint(policy.model_dump(mode="json"))
-        descriptor = {"transform": "request-image-v1", "source": image.source.reference.sha256,
+        descriptor = {"transform": "request-image-v2", "source": image.source.reference.sha256,
             "normalized": image.reference.sha256, "normalization": image.normalization_fingerprint,
             "policy": policy.model_dump(mode="json"), "encoder": _ENCODER,
             "resample": "lanczos", "png_compress_level": 6, "jpeg_subsampling": 0,
@@ -226,7 +226,14 @@ class ImageStore:
                     math.sqrt(policy.max_pixels / (width * height)))
         if isinstance(policy, ImageRequestPolicy):
             scale = min(scale, (policy.max_width or width) / width, (policy.max_height or height) / height)
-        return max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
+        width, height = max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
+        # Clamping the short side to one can exceed the scaled pixel budget.
+        if width * height > policy.max_pixels:
+            if width >= height:
+                width = policy.max_pixels // height
+            else:
+                height = policy.max_pixels // width
+        return width, height
 
     @staticmethod
     def _encode(image, codec, quality=None):

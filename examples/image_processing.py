@@ -38,6 +38,7 @@ async def main() -> None:
         variant = after["images"][0]["variant"]
         assert before["images"][0]["variant"] == variant
         assert (variant["image"]["width"], variant["image"]["height"]) == (512, 256)
+        assert variant["image"]["width"] * variant["image"]["height"] <= policy.request_defaults.max_pixels
         assert (variant["source"]["source"]["width"], variant["source"]["source"]["height"]) == (2400, 1200)
         assert second.conversation.items[-1].model_call.image_budget.precision == "estimated"
         print(json.dumps(variant["image"], indent=2))

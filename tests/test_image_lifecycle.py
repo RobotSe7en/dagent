@@ -129,21 +129,32 @@ async def test_missing_snapshot_returns_failed_audit_without_model_call(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_legacy_compaction_sees_image_and_keeps_recovery_reference(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("context_observability", [False, True])
+async def test_legacy_compaction_sees_image_and_keeps_recovery_reference(
+    tmp_path, stream, context_observability,
+):
     image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
     history = dagent.ConversationState(schema_version=5, items=(
         dagent.UserMessage(id="image", content="Analyze this. " * 500, images=(image,)),
         dagent.AssistantMessage(content="It contains a red square. " * 300),
     ))
-    provider = MockProvider([ChatResponse(content="The earlier image was red; inspect the saved snapshot for detail."),
+    provider = MockProvider([ChatResponse(content="The earlier image was red; inspect the saved snapshot for detail.")] * 2 + [
                              ChatResponse(content="continued")])
     provider.configured_context_window_tokens = 4096
     provider.max_output_tokens = 512
     with closing(dagent.Runner(provider=provider, workspace=tmp_path,
-                              image_input_policy=dagent.ImageInputPolicy())) as runner:
-        result = await runner.run(agent(context=dagent.ContextPolicy(compaction_trigger_ratio=.4,
-                                          summary_max_tokens=128)), input="continue", conversation=history,
-                                  workspace_path=tmp_path)
+                              image_input_policy=dagent.ImageInputPolicy(),
+                              context_observability=context_observability)) as runner:
+        target = agent(context=dagent.ContextPolicy(compaction_trigger_ratio=.4,
+                                                  summary_max_tokens=128))
+        kwargs = dict(input="continue", conversation=history, workspace_path=tmp_path)
+        if stream:
+            events = [event async for event in runner.stream(target, **kwargs)]
+            result = events[-1].data.result
+        else:
+            result = await runner.run(target, **kwargs)
+    assert result is not None and result.status == "completed"
     assert result.conversation.summary.images == (image,)
     compaction_input = provider.requests[0]["messages"][-1]["content"]
     assert compaction_input[-1]["type"] == "image_url"

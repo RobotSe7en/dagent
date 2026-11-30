@@ -101,6 +101,25 @@ def test_bounded_normalization_and_request_are_separate(tmp_path):
         assert (small.width, small.height) == (12, 8)
 
 
+@pytest.mark.parametrize("stage", ["normalization", "request"])
+@pytest.mark.parametrize("size", [(10000, 1), (1, 10000)])
+@pytest.mark.parametrize("max_pixels", [1, 100])
+def test_extreme_aspect_ratio_respects_pixel_cap(tmp_path, stage, size, max_pixels):
+    policy = dagent.ImageInputPolicy(
+        normalization=dagent.ImageNormalizationPolicy(max_pixels=max_pixels)
+    ) if stage == "normalization" else dagent.ImageInputPolicy()
+    store = ImageStore(policy)
+    source = store.admit(dagent.ImageData.from_bytes(png(size)), tmp_path)
+    image = source if stage == "normalization" else store.derive(
+        source, tmp_path, dagent.ImageRequestPolicy(max_pixels=max_pixels)
+    ).image
+    expected = (max_pixels, 1) if size[0] > size[1] else (1, max_pixels)
+    assert (image.width, image.height) == expected
+    assert image.width * image.height <= max_pixels
+    with Image.open(tmp_path / image.reference.path) as raster:
+        assert raster.size == expected
+
+
 def test_transform_cache_reuses_bytes_and_detects_corruption(tmp_path, monkeypatch):
     policy = dagent.ImageInputPolicy()
     store = ImageStore(policy)

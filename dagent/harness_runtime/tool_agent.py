@@ -1463,6 +1463,7 @@ class ToolAgentLoop:
                 max_output_tokens=summary_output_limit,
                 reasoning_effort=context_policy.compaction_reasoning_effort,
                 purpose="compaction",
+                stream=observer.enabled,
             )
 
             response = await self._chat(
