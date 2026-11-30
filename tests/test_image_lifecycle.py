@@ -257,7 +257,6 @@ async def test_static_dag_agent_reads_only_declared_artifact(tmp_path):
     graph.add_node(dagent.Node("describe", target=viewer, inputs={"prompt": "read inputs/a.png"},
                                artifact_inputs=[artifact]))
     with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
-        runner.add_image_tools()
         result = await runner.run(graph, artifact_uploads={"image": [dagent.ArtifactUpload("a.png", picture())]})
         with pytest.raises(ValueError, match="model_input"):
             await runner.run(graph, artifact_uploads={"image": [
@@ -331,7 +330,6 @@ async def test_image_reads_obey_symlink_boundaries(tmp_path):
     provider = MockProvider([ChatResponse(tool_calls=[ToolCall(id="read", name="tool_read_image",
                                                                arguments={"path": "escape.png"})])])
     with closing(dagent.Runner(provider=provider, workspace=workspace)) as runner:
-        runner.add_image_tools()
         result = await runner.run(agent(capabilities=["tool.read_image"], max_steps=1, review="careful"), input="read",
                                   workspace_path=workspace)
     assert result.requires_review or result.status == "failed"

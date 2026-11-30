@@ -703,4 +703,5 @@ def create_file_tool_registry() -> ToolRegistry:
     registry = ToolRegistry()
     register_file_tools(registry)
     register_shell_tools(registry)
+    register_image_tools(registry)
     return registry

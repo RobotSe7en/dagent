@@ -618,6 +618,9 @@ async def test_released_0112_checkpoint_resumes_with_new_builtin_declarations(tm
     assert [item.call_id for item in results(result)] == ["read", "write"]
     assert (tmp_path / "output.txt").read_text() == "hello"
     assert result.plan.max_tool_concurrency == 1
+    assert result.plan.capability_ids == checkpoint.plan.capability_ids
+    assert result.plan.capability_fingerprints == checkpoint.plan.capability_fingerprints
+    assert "tool_read_image" not in {tool["function"]["name"] for tool in provider.requests[0]["tools"]}
 
 
 @pytest.mark.asyncio

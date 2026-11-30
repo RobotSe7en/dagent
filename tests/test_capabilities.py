@@ -370,7 +370,7 @@ def test_capability_tool_adapter_keeps_explicit_empty_toolsets_empty() -> None:
         adapter.definitions(("builtin",))
 
 
-def test_default_builtin_toolset_exposes_read_write_search_and_shell() -> None:
+def test_default_builtin_toolset_exposes_read_write_search_shell_and_images() -> None:
     adapter = CapabilityToolAdapter(create_default_capability_catalog())
 
     names = [
@@ -385,4 +385,5 @@ def test_default_builtin_toolset_exposes_read_write_search_and_shell() -> None:
         "tool_list_files",
         "tool_grep",
         "tool_shell",
+        "tool_read_image",
     ]

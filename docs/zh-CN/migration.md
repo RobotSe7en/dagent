@@ -6,6 +6,26 @@
 
 当前稳定包版本为 `0.11.4`。
 
+## 下一版本（0.11.4 之后）
+
+图片读取成为默认内置工具。这会改变 `capabilities=None` 的 Agent 发送给模型的
+默认工具列表，并直接删除公开方法 `Runner.add_image_tools()`，不保留弃用过渡期。
+
+从 0.11.4 升级时：
+
+- 删除所有 `runner.add_image_tools()` 调用。每个 Runner 都会注册 `tool.read_image`，
+  包括用于恢复 checkpoint 的新 Runner。
+- 重命名使用 `tool.read_image` 的自定义工具；该 id 现在由默认内置工具占用。
+- 保留已有的显式 capability 列表；只有包含 `"tool.read_image"` 的列表会开放图片读取。
+  如果原先使用默认范围且需要排除图片读取，请显式列出应用所需的 capabilities，
+  不包含 `"tool.read_image"`。
+- Checkpoint 保留已保存的 capability 范围及指纹；恢复旧 checkpoint 不会自动扩充
+  其范围以加入图片工具。
+
+调用 `tool.read_image` 需要支持视觉输入的模型和端点。上传视觉标记、图片校验、预算、
+审核、沙箱传输和会话格式沿用既有行为。参见[图片输入](images.md)及
+[工作区图片示例](../../examples/image_reading.py)。
+
 ## 0.11.4
 
 使用 `pip install --upgrade 'dagent-ai==0.11.4'` 从 0.11.3 升级。

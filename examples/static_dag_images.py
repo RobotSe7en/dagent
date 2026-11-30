@@ -22,7 +22,6 @@ async def main() -> None:
                                      artifact_inputs=[image]))
     graph.output = node.content
     with TemporaryDirectory() as workspace, closing(dagent.Runner(provider=provider, workspace=workspace)) as runner:
-        runner.add_image_tools()
         result = await runner.run(graph, artifact_uploads={"image": [
             dagent.ArtifactUpload("screenshot.png", sample_image()),
         ]})

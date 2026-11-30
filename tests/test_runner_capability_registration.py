@@ -1296,13 +1296,14 @@ def test_reload_tools_rejects_non_tool_replace_ids(tmp_path) -> None:
     runner.close()
 
 
-def test_reload_tools_rejects_builtin_replace_ids(tmp_path) -> None:
+@pytest.mark.parametrize("capability_id", ["tool.read_file", "tool.read_image"])
+def test_reload_tools_rejects_builtin_replace_ids(tmp_path, capability_id) -> None:
     runner = _runner(tmp_path)
 
     with pytest.raises(ValueError, match="cannot replace built-in capability"):
-        runner.reload_tools({}, replace_ids={"tool.read_file"})
+        runner.reload_tools({}, replace_ids={capability_id})
 
-    assert runner.get_capability("tool.read_file") is not None
+    assert runner.get_capability(capability_id) is not None
     runner.close()
 
 

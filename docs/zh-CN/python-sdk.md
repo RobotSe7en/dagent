@@ -15,7 +15,8 @@ pip install dagent-ai
 import dagent
 ```
 
-图片能力：`ImageData`、`ImageReference`、`ImageInputPolicy`、`ImageInputError`、`ArtifactUpload.model_input`、`Runner.add_image_tools`，参见[图片输入](images.md)。
+图片能力：`ImageData`、`ImageReference`、`ImageInputPolicy`、`ImageInputError`、
+`ArtifactUpload.model_input` 和默认的 `tool.read_image` capability，参见[图片输入](images.md)。
 
 ## 常用入口
 

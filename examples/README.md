@@ -10,7 +10,7 @@ Image input examples ([English](../docs/en/images.md), [简体中文](../docs/zh
 
 - `image_uploads.py`: explicitly mark uploaded images as visual inputs.
 - `image_history.py`: continue twenty image turns, summarize older visual history and retain snapshot references.
-- `image_reading.py`: register `tool.read_image` and inspect an existing workspace file.
+- `image_reading.py`: inspect an existing workspace file with the default `tool.read_image` tool.
 - `image_validation.py`: validate dynamic DAG image results and request a corrected answer.
 - `image_mcp.py`: receive an image from a real local stdio MCP server (`--extra mcp`).
 - `static_dag_images.py`: let an Agent node explicitly read its declared artifact.

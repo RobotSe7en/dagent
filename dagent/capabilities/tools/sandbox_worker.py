@@ -20,7 +20,7 @@ import json
 import sys
 from typing import Any
 
-from dagent.capabilities.tools.file_tools import create_file_tool_registry, register_image_tools
+from dagent.capabilities.tools.file_tools import create_file_tool_registry
 from dagent.capabilities.tools.registry import content_and_value_from_result, ToolOutput
 
 
@@ -28,7 +28,6 @@ def run_request(request: dict[str, Any]) -> dict[str, Any]:
     tool_name = request["tool"]
     args = request.get("args") or {}
     registry = create_file_tool_registry()
-    register_image_tools(registry)
     tool = registry.get(tool_name)
     if tool is None:
         return {"ok": False, "error": f"Tool '{tool_name}' is not registered.", "error_type": "RuntimeError"}

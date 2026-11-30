@@ -2,6 +2,8 @@
 
 **Available since 0.11.4.** Install normally; Pillow is a
 base dependency. Choose a model and endpoint that accept visual inputs.
+The next release after 0.11.4 registers `tool.read_image` by default; see the
+[migration notes](migration.md#next-release-after-0114).
 
 ## Upload images explicitly
 
@@ -41,21 +43,20 @@ Other override precedence remains unchanged.
 
 ## Let an agent read a workspace image
 
-Image reading is an explicit capability registration:
+Every Runner registers `tool.read_image` by default:
 
 ```python
-runner.add_image_tools()
-agent = dagent.ToolAgent(
-    profile="conversation",
-    capabilities=["tool.read_image"],
-)
+agent = dagent.ToolAgent(profile="conversation")
 result = await runner.run(agent, input="Read uploads/screenshot.png and describe it.")
 ```
 
 `tool.read_image(path)` uses existing file boundaries and review rules. It is a
-parallel-safe read and supports the built-in sandbox transport. Register it in
-each fresh Runner that resumes a checkpoint using that tool. It is absent from
-the default tool catalog until registration.
+parallel-safe read and supports the built-in sandbox transport. Fresh Runners
+also register it when resuming checkpoints. If you set an agent's `capabilities`
+explicitly, include `"tool.read_image"` to allow image reading; an explicit scope
+that omits it keeps the tool unavailable. Reading an image sends its validated
+snapshot to the model; ordinary uploads still require `model_input="image"`
+to be submitted as visual inputs automatically.
 
 A Python function can return a typed image directly:
 
