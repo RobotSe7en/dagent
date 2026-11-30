@@ -2,8 +2,8 @@
 
 **Available since 0.11.4.** Install normally; Pillow is a
 base dependency. Choose a model and endpoint that accept visual inputs.
-The next release after 0.11.4 registers `tool.read_image` by default; see the
-[migration notes](migration.md#next-release-after-0114).
+Starting with 0.11.5, `tool.read_image` is registered by default; see the
+[migration notes](migration.md#0115).
 
 ## Upload images explicitly
 

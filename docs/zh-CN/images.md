@@ -37,8 +37,8 @@ result = await runner.run(
 
 ## 让 Agent 按需读取工作区图片
 
-从 0.11.4 之后的下一版本起，每个 Runner 默认注册 `tool.read_image`，参见
-[迁移说明](migration.md#下一版本0114-之后)：
+从 0.11.5 起，每个 Runner 默认注册 `tool.read_image`，参见
+[迁移说明](migration.md#0115)：
 
 ```python
 agent = dagent.ToolAgent(profile="conversation")

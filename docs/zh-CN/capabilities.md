@@ -45,7 +45,7 @@ Raw `CapabilityDefinition.id` 必须以受支持的 kind 前缀开头（`tool`�
 | `tool.list_files` | low | 列出路径下的文件与目录（目录以 `/` 结尾），最多 `depth` 层（默认 3）。传入 `glob`（如 `*.py`）时只列匹配的文件。输出达到 500 条后停止；结构化返回值就是已展示条目列表，DAG map 节点可直接对其扇出。 |
 | `tool.grep` | low | 使用 Python 正则语法搜索文件，可选 `glob` 文件名过滤。`PATH` 上有 `rg` 时使用兼容参数委托 ripgrep（argv 调用，绝不经过 shell），否则回退纯 Python 扫描。两种后端都不应用项目 ignore 文件，但都会排除内置的重型目录。输出为 `file:line:content`，上限 200 条。 |
 | `tool.shell` | high | 在受限工作目录内执行 shell 命令，默认 30s 超时。危险模式被硬性拦截，工作目录必须存在，显式 shell 路径参数会经过 boundary 检查，超长输出保留尾部（2000 行 / 100 KB）并加 `[TRUNCATED]` 头。超时会终止命令的整个进程组（包括管道中的子进程）、回收输出，并返回终态 `timed out after ... seconds` 错误。 |
-| `tool.read_image` | low | 通过模型的视觉输入查看 PNG、JPEG、WebP 或非动画 GIF。遵循文件边界和审核规则，支持并行读取与沙箱执行，受 `ImageInputPolicy` 限制。从 0.11.4 之后的下一版本起默认注册，参见[图片输入](images.md)。 |
+| `tool.read_image` | low | 通过模型的视觉输入查看 PNG、JPEG、WebP 或非动画 GIF。遵循文件边界和审核规则，支持并行读取与沙箱执行，受 `ImageInputPolicy` 限制。从 0.11.5 起默认注册，参见[图片输入](images.md)。 |
 
 每个 capability 有三个名字。`id` 是稳定执行身份，用于 scopes、traces、reviews 和
 DAG invocation payloads。`name` 是 LLM 可见函数名，用于 provider tool calls；

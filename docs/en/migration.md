@@ -5,9 +5,11 @@ that may require action when upgrading.
 
 ## Current Release Line
 
-The current stable package version is `0.11.4`.
+The current stable package version is `0.11.5`.
 
-## Next release (after 0.11.4)
+## 0.11.5
+
+Upgrade from 0.11.4 with `pip install --upgrade 'dagent-ai==0.11.5'`.
 
 Image reading becomes a default built-in tool. This changes the default model
 tool list for agents with `capabilities=None` and removes the public
