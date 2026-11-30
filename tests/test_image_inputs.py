@@ -130,7 +130,8 @@ def test_animation_and_snapshot_corruption_are_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_read_image_registration_and_parallel_order(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_read_image_and_parallel_order(tmp_path, stream):
     (tmp_path / "a.png").write_bytes(picture())
     (tmp_path / "b.png").write_bytes(picture("blue"))
     provider = MockProvider([ChatResponse(tool_calls=[
@@ -138,11 +139,14 @@ async def test_read_image_registration_and_parallel_order(tmp_path):
         ToolCall(id="b", name="tool_read_image", arguments={"path": "b.png"}),
     ]), ChatResponse(content="compared")])
     with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
-        assert runner.runtime.capability_catalog.get("tool.read_image") is None
-        assert runner.add_image_tools()[0].id == "tool.read_image"
-        assert len(runner.add_image_tools()) == 1
-        result = await runner.run(agent(capabilities=["tool.read_image"], max_tool_concurrency=2),
-                                  input="compare", workspace_path=tmp_path)
+        assert runner.get_capability("tool.read_image") is not None
+        viewer = dagent.ToolAgent(profile="conversation", max_tool_concurrency=2)
+        if stream:
+            events = [event async for event in runner.stream(viewer, input="compare", workspace_path=tmp_path)]
+            result = events[-1].data.result
+        else:
+            result = await runner.run(viewer, input="compare", workspace_path=tmp_path)
+    assert "tool_read_image" in {tool["function"]["name"] for tool in provider.requests[0]["tools"]}
     assert result.conversation.schema_version == 5
     assert [len(item.images) for item in result.conversation.items if isinstance(item, dagent.ToolResultMessage)] == [1, 1]
     messages = provider.requests[-1]["messages"]
@@ -150,6 +154,18 @@ async def test_read_image_registration_and_parallel_order(tmp_path):
     assert "call_id=a" in messages[-1]["content"][0]["text"]
     assert "call_id=b" in messages[-1]["content"][2]["text"]
     dagent.RunResult.model_validate(result.model_dump(mode="json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capabilities", [None, [], ["tool.read_file"], ["tool.read_image"]])
+async def test_default_read_image_respects_capability_scope(tmp_path, capabilities):
+    provider = MockProvider([ChatResponse(content="done")])
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
+        result = await runner.run(agent(capabilities=capabilities), input="hello")
+    names = {tool["function"]["name"] for tool in provider.requests[0]["tools"]}
+    assert ("tool_read_image" in names) == (capabilities is None or "tool.read_image" in capabilities)
+    assert result.conversation.schema_version == 4
+    assert not any(getattr(item, "images", ()) for item in result.conversation.items)
 
 
 @pytest.mark.asyncio
@@ -260,7 +276,6 @@ async def test_dynamic_dag_picture_result_reaches_planner_observation(tmp_path):
         ChatResponse(content=final_answer_response("seen")),
     ])
     with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
-        runner.add_image_tools()
         result = await runner.run(dagent.DagAgent(capabilities=["tool.read_image"]),
                                   input="read a.png", workspace_path=tmp_path)
     assert result.output_text == "seen"

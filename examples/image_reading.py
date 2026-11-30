@@ -17,9 +17,8 @@ async def main() -> None:
     ])
     with TemporaryDirectory() as workspace, closing(dagent.Runner(provider=provider, workspace=workspace)) as runner:
         Path(workspace, "screenshot.png").write_bytes(sample_image())
-        runner.add_image_tools()
         result = await runner.run(
-            dagent.ToolAgent(profile="conversation", capabilities=["tool.read_image"]),
+            dagent.ToolAgent(profile="conversation"),
             input="View screenshot.png.", workspace_path=workspace,
         )
         assert result.conversation.items[-2].images

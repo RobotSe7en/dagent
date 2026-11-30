@@ -7,6 +7,30 @@ that may require action when upgrading.
 
 The current stable package version is `0.11.4`.
 
+## Next release (after 0.11.4)
+
+Image reading becomes a default built-in tool. This changes the default model
+tool list for agents with `capabilities=None` and removes the public
+`Runner.add_image_tools()` method without a deprecation period.
+
+When upgrading from 0.11.4:
+
+- Remove all `runner.add_image_tools()` calls. Every Runner now registers
+  `tool.read_image`, including fresh Runners used for checkpoint recovery.
+- Rename custom tools using `tool.read_image`; this id is now reserved by the
+  default built-in tool.
+- Keep explicit capability lists unchanged. Only lists containing
+  `"tool.read_image"` expose image reading. To exclude image reading from an
+  agent that previously used the default scope, pass an explicit list of the
+  capabilities that application needs, omitting `"tool.read_image"`.
+- Checkpoints keep their saved capability scopes and fingerprints; resuming an
+  older checkpoint does not add the image tool to its scope.
+
+Calling `tool.read_image` requires a model and endpoint that accept visual
+inputs. Upload visual markers, image validation, budgets, review, sandbox
+transport and conversation formats retain their existing behavior. See
+[Image Inputs](images.md) and the [workspace image example](../../examples/image_reading.py).
+
 ## 0.11.4
 
 Upgrade from 0.11.3 with `pip install --upgrade 'dagent-ai==0.11.4'`.

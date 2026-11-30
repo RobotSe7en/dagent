@@ -37,20 +37,19 @@ result = await runner.run(
 
 ## 让 Agent 按需读取工作区图片
 
-图片读取需要显式注册 capability：
+从 0.11.4 之后的下一版本起，每个 Runner 默认注册 `tool.read_image`，参见
+[迁移说明](migration.md#下一版本0114-之后)：
 
 ```python
-runner.add_image_tools()
-agent = dagent.ToolAgent(
-    profile="conversation",
-    capabilities=["tool.read_image"],
-)
+agent = dagent.ToolAgent(profile="conversation")
 result = await runner.run(agent, input="读取 uploads/screenshot.png 并描述它。")
 ```
 
 `tool.read_image(path)` 遵循现有文件边界和审核规则，是可并行的只读工具，并支持内置沙箱
-传输。使用新 Runner 恢复包含该工具的 checkpoint 时，需要重新注册。注册前不会改变
-默认工具目录。
+传输。使用新 Runner 恢复 checkpoint 时也会自动注册。如果显式设置 Agent 的
+`capabilities`，需要包含 `"tool.read_image"` 才能读取图片；未包含它的显式范围不会开放
+此工具。读取图片后，校验过的快照会发送给模型；普通上传文件仍需标记
+`model_input="image"`，才会自动作为视觉输入提交。
 
 Python 函数可以直接返回类型化图片：
 

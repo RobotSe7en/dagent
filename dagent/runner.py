@@ -251,7 +251,6 @@ class Runner:
         self._mcp_server_managers: dict[str, Any] = {}
         initial_capabilities = list(capabilities)
         self._local_tool_binding_ids: set[str] = set()
-        self._image_tools_registered = False
         self._runtime = _create_runtime(
             workspace=self.workspace,
             runtime_directory=self.runtime_directory,
@@ -488,26 +487,6 @@ class Runner:
         self._local_tool_binding_ids.add(definition.id)
         self._refresh_registered_agent_runtime_configs()
         return definition
-
-    def add_image_tools(self) -> list[CapabilityDefinition]:
-        """Explicitly register image reading without changing default tool sets."""
-        from dagent.capabilities.tools.registry import ToolRegistry
-        from dagent.capabilities.tools.file_tools import register_image_tools
-        from dagent.capabilities.providers import ToolCapabilityProvider
-
-        self._ensure_open()
-        existing = self._runtime.capability_catalog.get("tool.read_image")
-        if existing is not None:
-            if not self._image_tools_registered:
-                raise ValueError("Capability tool.read_image is already registered.")
-            return [existing]
-        tools = ToolRegistry()
-        register_image_tools(tools)
-        ToolCapabilityProvider(tools).register_into(self._runtime.capability_catalog)
-        self._image_tools_registered = True
-        self._runtime.refresh_toolsets()
-        self._refresh_registered_agent_runtime_configs()
-        return [self._runtime.capability_catalog.get("tool.read_image")]
 
     def add_tools(self, capabilities: Iterable[CapabilityBinding]) -> list[CapabilityDefinition]:
         """Register ``@dagent.tool`` bindings as one atomic batch."""

@@ -18,6 +18,7 @@ BUILTIN_CAPABILITY_IDS = (
     "tool.list_files",
     "tool.grep",
     "tool.shell",
+    "tool.read_image",
 )
 
 

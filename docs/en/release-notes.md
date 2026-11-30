@@ -1,5 +1,28 @@
 # Release notes
 
+## Next release (after 0.11.4)
+
+Register `tool.read_image` with the default built-in tools for local and sandbox
+execution. Agents using the default capability scope can read workspace images
+without registration; explicit capability lists retain control over visibility.
+
+Breaking changes: the default model tool list now includes image reading, and
+`Runner.add_image_tools()` is removed without a compatibility alias or
+deprecation period. Delete calls to that method. Use an explicit capability list
+omitting `"tool.read_image"` when image reading should remain unavailable.
+Existing checkpoints retain their saved scopes and fingerprints. See the
+[migration notes](migration.md#next-release-after-0114) and updated
+[workspace image example](../../examples/image_reading.py).
+
+Image reading still requires a vision-capable model and endpoint. Uploads remain
+metadata-only unless explicitly selected for visual input; image limits, file
+boundaries and review rules continue to apply.
+
+Verification: the full Python suite passed with 2,801 tests and two skips. All
+five final capability-scope and released-checkpoint checks passed, as did the
+workspace image and static DAG image examples, new documentation links and
+`git diff --check`.
+
 ## 0.11.4 — opt-in image inputs
 
 Install with `pip install --upgrade 'dagent-ai==0.11.4'`. Existing 0.11.3
