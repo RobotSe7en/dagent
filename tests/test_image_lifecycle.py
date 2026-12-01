@@ -1,5 +1,6 @@
 """Images survive tool, compaction, persistence and review boundaries."""
 
+import asyncio
 import base64
 import json
 import hashlib
@@ -422,7 +423,6 @@ async def test_dynamic_planner_missing_image_preserves_failure_state(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cancelling_visual_stream_preserves_confirmed_resources(tmp_path):
-    import asyncio
     from dagent.providers import ChatStreamEvent
 
     class BlockingProvider(MockProvider):
@@ -447,6 +447,54 @@ async def test_cancelling_visual_stream_preserves_confirmed_resources(tmp_path):
     assert terminal.conversation_schema_version == 6
     assert images
     assert Path(images[0].workspace_path, images[0].reference.path).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay_at", ["prepared", "started", "completed"])
+async def test_visual_compaction_excludes_model_call_acks_from_deadline(tmp_path, delay_at):
+    class Provider(MockProvider):
+        async def count_prepared(self, call):
+            return ModelTokenCount(count=512, exact=True, includes_image_tokens=True)
+
+        async def stream_prepared(self, call):
+            content = (summary_response(text_only_request(call.request)).content
+                       if call.request.purpose == "compaction" else "Seen.")
+            self._responses.append(ChatResponse(content=content))
+            async for event in super().stream_prepared(call):
+                yield event
+
+    image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
+    history = dagent.ConversationState(schema_version=6, items=(
+        dagent.UserMessage(run_id="old", content="Look.", images=(image,)),
+        dagent.AssistantMessage(run_id="old", content="Seen."),
+    ))
+    provider = Provider()
+    observations = []
+    terminal = None
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path,
+            image_input_policy=dagent.ImageInputPolicy(max_images_per_request=1))) as runner:
+        async with asyncio.timeout(10):
+            async for event in runner.stream(agent(context=dagent.ContextPolicy(
+                    compaction_strategy="chunked", compaction_timeout_seconds=1)),
+                    input="Continue.", conversation=history, workspace_path=tmp_path,
+                    input_uploads=[dagent.ArtifactUpload("new.png", picture("blue"), model_input="image")],
+                    persistence=dagent.StreamPersistenceOptions()):
+                assert event.type != "run.failed"
+                if event.type != "conversation.changed":
+                    continue
+                batch = event.data
+                for observation in batch.observations:
+                    if observation.type == "model_call" and observation.model_call.request_purpose == "compaction":
+                        observations.append(observation)
+                        if observation.status == delay_at:
+                            await asyncio.sleep(1.1)
+                if batch.status is not None:
+                    terminal = batch
+                assert await runner.acknowledge_changes(batch.run_id, batch.batch_id)
+    assert [observation.status for observation in observations] == ["prepared", "started", "completed"]
+    assert terminal.status == "completed"
+    assert terminal.context_usage[-1].compacted_items == 2
+    assert len(provider.requests) == 2
 
 
 def test_real_sandbox_image_transport(tmp_path):

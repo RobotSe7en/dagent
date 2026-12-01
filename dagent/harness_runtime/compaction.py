@@ -14,7 +14,7 @@ from dagent.providers.model_io import (
     request_image_limit_reason, validate_request_images,
 )
 
-from dagent.harness_runtime.conversation_changes import flush_resources, current_changes
+from dagent.harness_runtime.conversation_changes import flush_resources, current_changes, persistence_wait_scope
 from dagent.harness_runtime.stream_delivery import PersistenceDeliveryError
 
 import asyncio
@@ -22,7 +22,8 @@ import json
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
@@ -317,6 +318,7 @@ class HistoryCompactor:
         self.prepared_call: Any = None
         self.prepared_request: ModelRequest | None = None
         self._prepared_estimate: int | None = None
+        self._timeouts: list[asyncio.Timeout] = []
         self.reset_budget()
 
     def reset_budget(self) -> None:
@@ -543,11 +545,33 @@ class HistoryCompactor:
         timeout = asyncio.timeout(max(0, self.deadline - monotonic()))
         try:
             async with timeout:
-                return await operation
+                self._timeouts.append(timeout)
+                try:
+                    with persistence_wait_scope(self._pause_deadline):
+                        return await operation
+                finally:
+                    self._timeouts.remove(timeout)
         except TimeoutError as exc:
             if not timeout.expired():
                 raise
             raise CompactionBudgetExceeded("Compaction deadline exhausted.") from exc
+
+    @contextmanager
+    def _pause_deadline(self) -> Iterator[None]:
+        """Pause both the episode deadline and its active asyncio timers."""
+        paused_at = monotonic()
+        timers = [(timer, timer.when()) for timer in self._timeouts if not timer.expired()]
+        for timer, _ in timers:
+            timer.reschedule(None)
+        try:
+            yield
+        finally:
+            elapsed = monotonic() - paused_at
+            if self.deadline is not None:
+                self.deadline += elapsed
+            for timer, when in timers:
+                if when is not None:
+                    timer.reschedule(when + elapsed)
 
     def before_attempt(self) -> None:
         if self.remaining_http_attempts < 1:
@@ -814,13 +838,8 @@ class HistoryCompactor:
         self.logical_calls += 1
         attempts_before = self.http_attempts
         if current_changes() is not None:
-            paused_at = monotonic()
-            try:
+            with self._pause_deadline():
                 await flush_resources()
-            finally:
-                # Host persistence is not part of the compaction/model budget.
-                if self.deadline is not None:
-                    self.deadline += monotonic() - paused_at
         try:
             raw = await self._bounded(self.chat(request))
         except PersistenceDeliveryError:

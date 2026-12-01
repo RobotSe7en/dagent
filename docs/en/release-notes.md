@@ -8,6 +8,11 @@ Workspace originals and old immutable history stay unchanged. Persist manifests
 of actual request images, dimensions, lengths and digests, with frozen request
 fingerprints and ACK-gated model-call observations.
 
+Runtime fixes: legacy visual requests rejected by rendering still compact history
+when the local estimate exceeds the input budget. Persistence ACK waits are
+excluded from compaction deadlines, including model-call observations. Cancelling
+while acknowledging a prepared call now records its cancelled terminal state.
+
 `cache_aware`, `chunked` and `legacy` now prefer a trusted complete image count,
 then model rules, then a versioned open-model envelope. Missing precision alone
 no longer aborts generation or summaries. Estimates exclude Base64, preserve

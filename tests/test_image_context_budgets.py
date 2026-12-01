@@ -12,6 +12,7 @@ from dagent.harness_runtime.context import ContextAssembler
 from dagent.harness_runtime.images import save_image, source_images
 from dagent.harness_runtime.result_storage import ResultStore
 from dagent.providers import ChatResponse, MockProvider, ToolCall
+from dagent.providers.openai_compatible import ProviderRenderRejected
 from dagent.providers.model_io import (
     ModelRequest, ModelTokenCount, ModelUserInput,
     request_image_count, text_only_request, validate_request_images,
@@ -39,6 +40,54 @@ async def test_uncovered_image_count_still_enforces_discovered_server_window(tmp
     assert failure.value.usage.context_window_tokens == 4096
     assert failure.value.usage.server_max_model_len == 4096
     assert not posts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+@pytest.mark.parametrize("over_budget", [False, True])
+async def test_legacy_visual_render_rejection_compacts_only_locally_oversized_history(tmp_path, protocol, over_budget):
+    image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
+    history = _visual_history(image)
+    history = history.model_copy(update={"items": tuple(
+        item.model_copy(update={"content": "history " * 700})
+        if over_budget and isinstance(item, dagent.UserMessage) and item.run_id != "current" else item
+        for item in history.items)})
+    batches = []
+    rejected = []
+
+    async def count(call):
+        if any(item.source_id == history.items[0].id for item in call.request.items):
+            rejected.append(call)
+            raise ProviderRenderRejected("Request exceeds the render window.")
+        return ModelTokenCount(count=256, exact=True, includes_image_tokens=True)
+
+    async def compact(previous, items, limit):
+        batches.append(items)
+        return dagent.ContextSummary(content="Earlier images were analyzed.",
+            source_item_count=(previous.source_item_count if previous else 0) + len(items))
+
+    window = 8192 if over_budget else 131072
+    async with _endpoint(protocol=protocol, token_counting="heuristic",
+                         context_window_tokens=window, max_output_tokens=512) as (provider, posts):
+        assembler = ContextAssembler(context_window_tokens=window, max_output_tokens=512,
+            request_preparer=provider.prepare_call, prepared_token_counter=count)
+
+        async def prepare():
+            return await assembler.prepare(system_message={"content": "Help."}, conversation=history,
+                policy=dagent.ContextPolicy(), active_run_id="current", compact=compact,
+                result_store=ResultStore(tmp_path, ".runtime"))
+
+        if over_budget:
+            prepared = await prepare()
+            assert batches and prepared.usage.compacted_items > 0
+            assert prepared.usage.estimated_input_tokens == 256
+            assert prepared.usage.image_count == 1
+            assert prepared.prepared_call.image_budget is not None
+        else:
+            with pytest.raises(ProviderRenderRejected):
+                await prepare()
+            assert not batches
+    assert rejected and not posts
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ from dagent.harness_runtime.result_projection import (
 )
 
 from dagent.providers.base import StructuredOutputFormat, ToolCall
+from dagent.providers.openai_compatible import ProviderRenderRejected
 from dagent.providers.model_io import (
     ModelAssistantTurn,
     ModelRequest,
@@ -663,8 +664,20 @@ class ContextAssembler:
             call = await self.request_preparer(request, stream=stream)
             count = None
             if self.prepared_token_counter is not None:
-                call, count = await count_prepared_call(call, counter=self.prepared_token_counter,
-                    reprepare=lambda: self.request_preparer(request, stream=stream))
+                try:
+                    call, count = await count_prepared_call(call, counter=self.prepared_token_counter,
+                        reprepare=lambda: self.request_preparer(request, stream=stream))
+                except ProviderRenderRejected:
+                    estimate = math.ceil(estimated_payload_tokens(call, self.token_counter)
+                                         * (1 + policy.token_safety_margin))
+                    window = min((value for value in (self.configured_context_window_tokens,
+                        self.server_max_model_len, self.model_context_window_tokens) if value is not None),
+                        default=self.context_window_tokens)
+                    output = call.effective_max_output_tokens or request.max_output_tokens or 1
+                    # Render rejects oversized candidates before counting them.
+                    # Only a locally over-budget rejection is a compaction signal.
+                    if estimate + output <= window:
+                        raise
             validate_prepared_image_selection(request, call)
             self._visual_call = call
             if count is not None and count.max_model_len is not None:

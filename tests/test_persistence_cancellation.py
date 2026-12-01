@@ -8,6 +8,7 @@ import pytest
 import dagent
 from dagent.providers import ChatResponse, MockProvider, ToolCall
 from tests.test_conversation_changes import Host
+from tests.test_image_inputs import picture
 
 
 @pytest.mark.asyncio
@@ -148,6 +149,37 @@ async def test_cancel_does_not_confirm_failed_delivery(tmp_path, action):
         assert delivery.acknowledged_sequence == 0 and delivery.acknowledged_revision == 0
         assert provider.requests == []
         assert not runner._persistent_deliveries and not runner._active_run_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["prepared", "started"])
+async def test_cancel_while_acknowledging_visual_call_records_cancelled_terminal(tmp_path, cancel_at):
+    provider = MockProvider([ChatResponse(content="must not run")])
+    observations = []
+    terminal = None
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
+        async with asyncio.timeout(5):
+            async for event in runner.stream(dagent.ToolAgent(profile="conversation", capabilities=[]),
+                    input="Look.", input_uploads=[dagent.ArtifactUpload("a.png", picture(), model_input="image")],
+                    persistence=dagent.StreamPersistenceOptions()):
+                assert event.type != "run.failed"
+                if event.type != "conversation.changed":
+                    continue
+                batch = event.data
+                for observation in batch.observations:
+                    if observation.type == "model_call":
+                        observations.append(observation)
+                        if observation.status == cancel_at:
+                            assert await runner.cancel(batch.run_id)
+                if batch.status is not None:
+                    terminal = batch
+                assert await runner.acknowledge_changes(batch.run_id, batch.batch_id)
+    expected = ["prepared", "cancelled"] if cancel_at == "prepared" else ["prepared", "started", "cancelled"]
+    assert [observation.status for observation in observations] == expected
+    assert len({observation.call_id for observation in observations}) == 1
+    assert observations[-1].error_type == "CancelledError"
+    assert terminal.status == "cancelled"
+    assert not provider.requests
 
 
 async def collect(stream):

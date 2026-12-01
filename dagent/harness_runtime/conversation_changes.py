@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -56,6 +56,19 @@ class ChangeScope:
 
 
 _CURRENT: ContextVar[ChangeScope | None] = ContextVar("dagent_conversation_changes", default=None)
+_PERSISTENCE_WAIT: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "dagent_persistence_wait", default=None,
+)
+
+
+@contextmanager
+def persistence_wait_scope(pause: Callable[[], AbstractContextManager[None]]) -> Iterator[None]:
+    """Suspend an active model budget while the host acknowledges a batch."""
+    token = _PERSISTENCE_WAIT.set(pause)
+    try:
+        yield
+    finally:
+        _PERSISTENCE_WAIT.reset(token)
 
 
 def current_changes() -> ChangeScope | None:
@@ -224,7 +237,9 @@ class ConversationChangePublisher:
                 output_item_id=output_id, output_text=output_text,
                 checkpoint=result.checkpoint if result is not None and status == "awaiting_review" else None,
             )
-            cancelled = await self.delivery.publish(batch)
+            pause = _PERSISTENCE_WAIT.get()
+            with pause() if pause is not None else nullcontext():
+                cancelled = await self.delivery.publish(batch)
             self.conversation = after
             self._messages.update(selected)
             with self._resource_lock:

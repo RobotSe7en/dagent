@@ -117,8 +117,8 @@ async def provider_events(
 ) -> AsyncIterator[ModelStreamEvent]:
     """Send counted snapshots; only the budget owner may prepare replacements.
 
-    Persistent delivery never waits here: a model stream keeps flowing while a
-    slow reader catches up, and delivery failures surface at batch publication.
+    Model-call publications wait for persistence ACKs. Token delivery keeps the
+    model stream flowing, and delivery failures surface at batch publication.
     """
     guard = _ReprepareGuard(prepared)
     while True:
@@ -131,9 +131,9 @@ async def provider_events(
         error = None
         emitted = False
         retry = None
-        await publish_model_call(call_id, prepared, "prepared")
-        await flush_resources()
         try:
+            await publish_model_call(call_id, prepared, "prepared")
+            await flush_resources()
             await publish_model_call(call_id, prepared, "started")
             if stream:
                 events = (provider.stream_prepared(prepared) if prepared is not None
