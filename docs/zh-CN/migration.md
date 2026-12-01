@@ -4,7 +4,37 @@
 
 ## 当前发布线
 
-当前稳定包版本为 `0.11.5`。
+当前包版本为 `0.11.6`。
+
+## 0.11.6
+
+新版本发布后固定使用不可变 SDK 构建 `dagent-ai==0.11.6`，同步升级 Runtime 环境或
+wheel 与 lockfile。只改控制面依赖不会升级已部署 Runtime；SDK 不需要 Enterprise 专属依赖。
+
+本版本调整图片行为与格式。纯文本公开契约、普通文件、capability 授权与 MCP 图片
+显式启用方式不变。视觉输入使用方需要：
+
+- 删除 `ImageInputPolicy.estimated_tokens_per_image`。通过 `request_defaults` 或
+  `Provider.image_policy.request` 设置请求尺寸，通过 `ImageModelPolicy.token_rule`
+  配置已知模型规则。未知模型使用版本化尺寸估算，完整精确计数仍优先。
+- 接受自动归一化与请求派生。`ImageReference` 根字段描述归一化图片，`source`
+  保留原始快照。实际入模证据与历史预览使用 `ModelCallMetadata.request_images`，
+  持久化它引用的派生图片与清单资源。
+- 支持 Conversation V6、RunState V7、Plan/Checkpoint V10、视觉 batch V3、视觉压缩
+  归档 V2；纯文本仍为 V4/V6/V9/V2/V1。V3 新增 `observations[].type="model_call"`，
+  含 prepared/started/终止状态，发送前与资源一起完成持久化 ACK。
+- 恢复资源后，通过普通 Runner 续接 API 传入既有 V5 会话即可原 ID 导入，旧不可变
+  历史不被覆盖。保留 `cache_aware`，无需新建会话；首次转换前缀报告
+  `image_pipeline_upgrade`，可能产生一次缓存未命中。
+- **旧视觉 review checkpoint** 先在 0.11.5 完成待审核运行再升级；0.11.6 会抛出
+  `ImageCheckpointUpgradeRequired`。普通旧视觉会话可以继续，新视觉 checkpoint 冻结图片策略。
+- 自定义 Provider 实现视觉 prepared 发送并保留冻结 payload、预算与图片证据。
+  未经运行侧准备的底层原始图片调用不再支持。
+
+先升级读取端和持久化消费端，再启用新 Runtime；旧 SDK 不能读取新视觉记录。
+需要回退时保留旧环境和旧不可变历史，在旧环境完成旧待处理运行；新视觉记录必须使用
+新 SDK。参见[图片处理与预算](image-processing-and-budgets.md)与
+[可运行示例](../../examples/image_processing.py)。
 
 ## 0.11.5
 

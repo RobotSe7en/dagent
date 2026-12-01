@@ -12,6 +12,7 @@ from dagent.harness_runtime.context import ContextAssembler
 from dagent.harness_runtime.images import save_image, source_images
 from dagent.harness_runtime.result_storage import ResultStore
 from dagent.providers import ChatResponse, MockProvider, ToolCall
+from dagent.providers.openai_compatible import ProviderRenderRejected
 from dagent.providers.model_io import (
     ModelRequest, ModelTokenCount, ModelUserInput,
     request_image_count, text_only_request, validate_request_images,
@@ -27,11 +28,10 @@ from tests.test_reasoning_mapping import _endpoint
 @pytest.mark.asyncio
 async def test_uncovered_image_count_still_enforces_discovered_server_window(tmp_path):
     async with _endpoint(protocol="chat_completions", token_counting="vllm") as (provider, posts):
-        async def tokenize(path, body):
-            assert path == "/tokenize"
-            return {"count": 5000, "max_model_len": 4096}
+        async def count(call):
+            return ModelTokenCount(count=5000, max_model_len=4096, exact=False, includes_image_tokens=False)
 
-        provider._post_root_json = tokenize
+        provider.count_prepared = count
         with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
             with pytest.raises(dagent.ContextWindowExceeded) as failure:
                 await runner.run(dagent.ToolAgent(profile="conversation", capabilities=[]),
@@ -43,11 +43,60 @@ async def test_uncovered_image_count_still_enforces_discovered_server_window(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+@pytest.mark.parametrize("over_budget", [False, True])
+async def test_legacy_visual_render_rejection_compacts_only_locally_oversized_history(tmp_path, protocol, over_budget):
+    image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
+    history = _visual_history(image)
+    history = history.model_copy(update={"items": tuple(
+        item.model_copy(update={"content": "history " * 700})
+        if over_budget and isinstance(item, dagent.UserMessage) and item.run_id != "current" else item
+        for item in history.items)})
+    batches = []
+    rejected = []
+
+    async def count(call):
+        if any(item.source_id == history.items[0].id for item in call.request.items):
+            rejected.append(call)
+            raise ProviderRenderRejected("Request exceeds the render window.")
+        return ModelTokenCount(count=256, exact=True, includes_image_tokens=True)
+
+    async def compact(previous, items, limit):
+        batches.append(items)
+        return dagent.ContextSummary(content="Earlier images were analyzed.",
+            source_item_count=(previous.source_item_count if previous else 0) + len(items))
+
+    window = 8192 if over_budget else 131072
+    async with _endpoint(protocol=protocol, token_counting="heuristic",
+                         context_window_tokens=window, max_output_tokens=512) as (provider, posts):
+        assembler = ContextAssembler(context_window_tokens=window, max_output_tokens=512,
+            request_preparer=provider.prepare_call, prepared_token_counter=count)
+
+        async def prepare():
+            return await assembler.prepare(system_message={"content": "Help."}, conversation=history,
+                policy=dagent.ContextPolicy(), active_run_id="current", compact=compact,
+                result_store=ResultStore(tmp_path, ".runtime"))
+
+        if over_budget:
+            prepared = await prepare()
+            assert batches and prepared.usage.compacted_items > 0
+            assert prepared.usage.estimated_input_tokens == 256
+            assert prepared.usage.image_count == 1
+            assert prepared.prepared_call.image_budget is not None
+        else:
+            with pytest.raises(ProviderRenderRejected):
+                await prepare()
+            assert not batches
+    assert rejected and not posts
+
+
+@pytest.mark.asyncio
 async def test_default_legacy_image_conversation_continues_past_fourteen_turns(tmp_path):
     provider = MockProvider([ChatResponse(content="The image was analyzed.")] * 50)
     conversation = None
     compacted = 0
-    with closing(dagent.Runner(provider=provider, workspace=tmp_path)) as runner:
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path,
+        image_input_policy=dagent.ImageInputPolicy(max_images_per_request=8))) as runner:
         for index in range(20):
             result = await runner.run(dagent.ToolAgent(profile="conversation", capabilities=[]),
                 input="Describe this image.", conversation=conversation, workspace_path=tmp_path,
@@ -69,7 +118,6 @@ def _limited_policy(limit, data):
     return dagent.ImageInputPolicy(
         max_images_per_request=2 if limit == "count" else 16,
         max_total_image_bytes=2 * len(data) if limit == "bytes" else 100 * 1024 * 1024,
-        estimated_tokens_per_image=64,
     )
 
 
@@ -278,7 +326,7 @@ async def test_strict_small_window_uses_exact_image_count_despite_large_estimate
             target = dagent.ToolAgent(profile="conversation", capabilities=[],
                 context=dagent.ContextPolicy(compaction_strategy=strategy))
             arguments = dict(input="Look.", input_uploads=[
-                dagent.ArtifactUpload("a.png", picture(), model_input="image")])
+                dagent.ArtifactUpload("a.png", picture(size=(2048, 2048)), model_input="image")])
             if stream:
                 events = [event async for event in runner.stream(target, **arguments)]
                 result = events[-1].data.result
@@ -286,6 +334,7 @@ async def test_strict_small_window_uses_exact_image_count_despite_large_estimate
                 result = await runner.run(target, **arguments)
     assert result.status == "completed" and counted
     assert result.context_usage[-1].estimated_input_tokens == 300
+    assert result.conversation.items[-1].model_call.image_budget.precision == "exact"
     assert len(posts) == 1
 
 

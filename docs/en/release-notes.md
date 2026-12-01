@@ -1,5 +1,40 @@
 # Release notes
 
+## 0.11.6 — runtime image preparation and estimated visual budgets
+
+Add shared original admission/normalization and cached model-specific image
+variants across uploads, Python/MCP tools, read_image, sandbox and DAG roles.
+Workspace originals and old immutable history stay unchanged. Persist manifests
+of actual request images, dimensions, lengths and digests, with frozen request
+fingerprints and ACK-gated model-call observations.
+
+Runtime fixes: legacy visual requests rejected by rendering still compact history
+when the local estimate exceeds the input budget. Persistence ACK waits are
+excluded from compaction deadlines, including model-call observations. Cancelling
+while acknowledging a prepared call now records its cancelled terminal state.
+
+`cache_aware`, `chunked` and `legacy` now prefer a trusted complete image count,
+then model rules, then a versioned open-model envelope. Missing precision alone
+no longer aborts generation or summaries. Estimates exclude Base64, preserve
+safety margin/output reservation and never claim exact coverage.
+
+Image contracts change: remove the fixed per-image estimate setting, enable
+bounded runtime transformations, and version visual records to Conversation V6,
+RunState V7, Plan/Checkpoint V10, batch V3 and archive V2. Ordinary V5 conversations
+continue under the same ID after import; old visual review checkpoints must be
+completed on 0.11.5 first. Text-only contracts and formats are unchanged.
+See [migration](migration.md#0116) and [configuration](image-processing-and-budgets.md).
+Consume the new immutable package as `dagent-ai==0.11.6` after publication and
+redeploy the Runtime; this source change does not publish a package.
+
+Verification and limits: offline native HTTP tests cover both protocols,
+streaming modes, all context strategies, actual-byte evidence, counters, cache,
+review and corruption. Full Python suite with dev/MCP: 2,867 passed, 2 live
+MiniMax tests skipped. All seven image examples passed from an isolated wheel
+installation; wheel/sdist builds and `git diff --check` passed. No live model
+inference or universal token upper-bound guarantee is provided.
+
+
 ## 0.11.5 — default image reading
 
 Install with `pip install --upgrade 'dagent-ai==0.11.5'`. This release includes

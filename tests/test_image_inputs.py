@@ -46,16 +46,18 @@ async def test_visual_upload_is_explicit_and_portable(tmp_path, stream, format):
         else:
             result = await runner.run(agent(), **kwargs)
     assert result.output_text == "red"
-    assert result.conversation.schema_version == 5
+    assert result.conversation.schema_version == 6
     image = result.conversation.items[0].images[0]
-    assert image.reference.sha256 == hashlib.sha256(data).hexdigest()
+    assert image.source.reference.sha256 == hashlib.sha256(data).hexdigest()
     assert (image.width, image.height) == (12, 8)
-    assert (Path(result.state.workspace_path) / image.reference.path).read_bytes() == data
+    assert (Path(result.state.workspace_path) / image.source.reference.path).read_bytes() == data
     parts = provider.requests[0]["messages"][-1]["content"]
     assert parts[0]["type"] == "text" and parts[-1]["type"] == "image_url"
-    assert base64.b64decode(parts[-1]["image_url"]["url"].split(",")[1]) == data
+    actual = base64.b64decode(parts[-1]["image_url"]["url"].split(",")[1])
+    manifest = json.loads((Path(result.workspace_path) / result.conversation.items[-1].model_call.request_images.path).read_text())
+    assert hashlib.sha256(actual).hexdigest() == manifest["images"][0]["variant"]["image"]["reference"]["sha256"]
     assert result.context_usage[-1].image_count == 1
-    assert result.context_usage[-1].estimated_image_tokens == 8192
+    assert result.context_usage[-1].estimated_image_tokens == 1856
     serialized = result.model_dump(mode="json")
     assert "base64," not in json.dumps(serialized)
     assert dagent.RunResult.model_validate(serialized).conversation == result.conversation
@@ -147,7 +149,7 @@ async def test_default_read_image_and_parallel_order(tmp_path, stream):
         else:
             result = await runner.run(viewer, input="compare", workspace_path=tmp_path)
     assert "tool_read_image" in {tool["function"]["name"] for tool in provider.requests[0]["tools"]}
-    assert result.conversation.schema_version == 5
+    assert result.conversation.schema_version == 6
     assert [len(item.images) for item in result.conversation.items if isinstance(item, dagent.ToolResultMessage)] == [1, 1]
     messages = provider.requests[-1]["messages"]
     assert [message["role"] for message in messages[-3:]] == ["tool", "tool", "user"]
@@ -204,15 +206,15 @@ async def test_known_unsupported_vision_is_rejected_before_generation(tmp_path, 
     assert not posts
 
 
-def test_legacy_chat_and_tool_output_projection(tmp_path):
+def test_typed_image_projection_and_raw_chat_rejection(tmp_path):
     image = project_images((save_image(dagent.ImageData.from_bytes(picture()), tmp_path),), tmp_path)[0]
     original = [{"role": "user", "content": [{"type": "text", "text": "view"},
                 {"type": "image_url", "image_url": {"url": image.data_url}}]}]
-    assert model_request_to_chat(chat_messages_to_model_request(original)) == original
-    interleaved = [{"role": "user", "content": [original[0]["content"][1],
-                   {"type": "text", "text": "This image comes before its caption."},
-                   original[0]["content"][1]]}]
-    assert model_request_to_chat(chat_messages_to_model_request(interleaved)) == interleaved
+    with pytest.raises(dagent.ImageInputError, match="Runner visual input preparation"):
+        chat_messages_to_model_request(original)
+    request = ModelRequest(instructions="", items=(ModelUserInput(
+        source_id="input", content=image_content("view", (image,))),))
+    assert model_request_to_chat(request) == original
     request = ModelRequest(instructions="", items=(ModelToolResultInput(
         source_id="result", call_id="call", name="read", content=image_content("image", (image,))),))
     output = model_request_to_responses_input(request)[0]
@@ -343,15 +345,11 @@ async def test_strict_prepared_visual_request_uses_covered_frozen_count(tmp_path
         with closing(dagent.Runner(provider=CountedProvider(), workspace=tmp_path)) as runner:
             kwargs = dict(input="see", input_uploads=[dagent.ArtifactUpload("a", picture(), model_input="image")])
             configured = agent(context=dagent.ContextPolicy(compaction_strategy=strategy))
-            if covers_images:
-                result = await runner.run(configured, **kwargs)
-                assert result.output_text == "seen"
-                assert len(posts) == 1
-            else:
-                with pytest.raises(ImageInputError, match="counter") as failure:
-                    await runner.run(configured, **kwargs)
-                assert failure.value.result.conversation.items[0].images
-                assert not posts
+            result = await runner.run(configured, **kwargs)
+            assert result.output_text == "seen"
+            assert len(posts) == 1
+            assert result.conversation.items[-1].model_call.image_budget.precision == (
+                "exact" if covers_images else "estimated")
 
 
 @pytest.mark.asyncio

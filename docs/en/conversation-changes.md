@@ -1,5 +1,13 @@
 # Persist ToolLoop conversations from the stream
 
+Since **0.11.6**, visual conversations use batch V3 / conversation V6. It adds
+`observations[].type="model_call"` (`ConversationModelCallObservation`) with
+prepared, started, completed, failed and cancelled statuses. Persist its
+`model_call.request_images` manifest and all referenced image objects; use the
+manifest for the actual image preview. Prepared observations and resources are
+ACKed before dispatch, including compaction. Text-only batches retain V2.
+See [image evidence and migration](image-processing-and-budgets.md).
+
 For explicit visual inputs, image tool results, budgets and snapshot recovery, see [Image Inputs](images.md).
 
 Opt-in [user interactions](user-interactions.md) produce ordinary results for the

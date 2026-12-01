@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from dagent.harness_runtime.conversation_changes import publish_model_call, flush_resources
 from dataclasses import replace
 from collections.abc import AsyncIterator, Awaitable, Callable
 from time import monotonic
@@ -11,7 +13,7 @@ from uuid import uuid4
 from dagent.harness_runtime.execution_usage import record_model_turn
 from dagent.providers.model_io import (
     ModelRequest, ModelStreamEvent, ModelTokenCount, PreparedModelCall,
-    complete_model, stream_model, request_image_count,
+    ModelResponse, complete_model, stream_model, request_image_count,
 )
 from dagent.providers.openai_compatible import ProviderReprepareRequired, ProviderResponseError
 
@@ -46,9 +48,6 @@ async def count_prepared_call(
     while True:
         try:
             count = await counter(prepared)
-            if (request_image_count(prepared.request) and count is not None
-                    and count.exact is True and count.includes_image_tokens is True):
-                prepared = replace(prepared, verified_image_fingerprint=prepared.fingerprint)
             return prepared, count
         except ProviderReprepareRequired as exc:
             if guard is None:
@@ -93,6 +92,24 @@ class ContextObserver:
             self.last_progress = 0.0
 
 
+async def complete_model_call(provider, request, *, prepared=None) -> ModelResponse:
+    """Preserve ordinary dispatch; visual roles share the persisted call gate."""
+    if not request_image_count(request):
+        record_model_turn()
+        return await complete_model(provider, request, prepared=prepared)
+    response = None
+    events = provider_events(provider, request, stream=False, prepared=prepared)
+    try:
+        async for event in events:
+            if event.response is not None:
+                response = event.response
+    finally:
+        await events.aclose()
+    if response is None:
+        raise ProviderResponseError("incomplete", reason="missing_terminal_response")
+    return response
+
+
 async def provider_events(
     provider: Any, request: ModelRequest, *, stream: bool, prepared: Any = None,
     reprepare: Callable[[], Awaitable[Any]] | None = None,
@@ -100,8 +117,8 @@ async def provider_events(
 ) -> AsyncIterator[ModelStreamEvent]:
     """Send counted snapshots; only the budget owner may prepare replacements.
 
-    Persistent delivery never waits here: a model stream keeps flowing while a
-    slow reader catches up, and delivery failures surface at batch publication.
+    Model-call publications wait for persistence ACKs. Token delivery keeps the
+    model stream flowing, and delivery failures surface at batch publication.
     """
     guard = _ReprepareGuard(prepared)
     while True:
@@ -115,6 +132,9 @@ async def provider_events(
         emitted = False
         retry = None
         try:
+            await publish_model_call(call_id, prepared, "prepared")
+            await flush_resources()
+            await publish_model_call(call_id, prepared, "started")
             if stream:
                 events = (provider.stream_prepared(prepared) if prepared is not None
                           else stream_model(provider, request))
@@ -142,6 +162,8 @@ async def provider_events(
             error = exc
             raise
         finally:
+            await publish_model_call(call_id, prepared,
+                "cancelled" if isinstance(error, asyncio.CancelledError) else "failed" if error else "completed", error)
             if observer is not None:
                 if error is None and response is None:
                     error = ProviderResponseError("incomplete", reason="missing_terminal_response")

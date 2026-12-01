@@ -62,6 +62,7 @@ from dagent.harness_runtime.llm_retry import (
     run_with_llm_retries,
 )
 from dagent.harness_runtime.execution_usage import record_model_turn
+from dagent.harness_runtime.model_observation import complete_model_call, provider_events
 from dagent.harness_runtime.static_agent_review import (
     StaticAgentExecutionControl,
     StaticAgentReviewRequired,
@@ -73,7 +74,6 @@ from dagent.providers.model_io import (
     ModelRequest,
     chat_messages_to_model_request,
     chat_response_from_model,
-    complete_model,
     stream_model,
 )
 from dagent.schemas import (
@@ -174,7 +174,11 @@ class DAGAgent:
             model_context_window_tokens=getattr(
                 loop.provider, "model_context_window_tokens", None,
             ),
+            request_preparer=getattr(loop.provider, "prepare_call", None),
+            prepared_token_counter=getattr(loop.provider, "count_prepared", None),
             request_token_counter=getattr(loop.provider, "count_tokens", None),
+            image_model_policy=getattr(loop.provider, "image_policy", None),
+            image_token_estimator=getattr(loop.provider, "estimate_image_tokens", None),
             request_reasoning_field=getattr(
                 loop.provider,
                 "context_reasoning_field",
@@ -510,7 +514,11 @@ class DAGAgentLoop:
             model_context_window_tokens=getattr(
                 provider, "model_context_window_tokens", None,
             ),
+            request_preparer=getattr(provider, "prepare_call", None),
+            prepared_token_counter=getattr(provider, "count_prepared", None),
             request_token_counter=getattr(provider, "count_tokens", None),
+            image_model_policy=getattr(provider, "image_policy", None),
+            image_token_estimator=getattr(provider, "estimate_image_tokens", None),
             request_reasoning_field=getattr(
                 provider,
                 "context_reasoning_field",
@@ -618,6 +626,7 @@ class DAGAgentLoop:
         response = await _chat_for_dag(
             self.provider,
             prepared.request,
+            prepared_call=prepared.prepared_call,
             run_id=resolved_task_id,
             model_step=model_step,
             on_token=on_token,
@@ -734,7 +743,7 @@ class DAGAgentLoop:
         prepared = await self.context_assembler.prepare(
             system_message=system_message,
             conversation=ConversationState(
-                schema_version=5 if source_images(items) else 4,
+                schema_version=6 if source_images(items) else 4,
                 items=(
                     UserMessage(
                         content=source,
@@ -752,6 +761,7 @@ class DAGAgentLoop:
 
         response = await _chat_for_dag(
             self.provider, prepared.request,
+            prepared_call=prepared.prepared_call,
             retry_policy=self.llm_retry_policy,
             retry_sleep=self.llm_retry_sleep,
         )
@@ -1692,6 +1702,7 @@ async def _chat_for_dag(
     retry_policy: LLMRetryPolicy = DEFAULT_LLM_RETRY_POLICY,
     retry_sleep: LLMRetrySleep = asyncio.sleep,
     response_format: StructuredOutputFormat | None = None,
+    prepared_call=None,
 ) -> ChatResponse:
     request = (
         replace(request_or_messages, response_format=response_format)
@@ -1705,8 +1716,7 @@ async def _chat_for_dag(
     )
 
     async def chat_attempt() -> ChatResponse:
-        record_model_turn()
-        return chat_response_from_model(await complete_model(provider, request))
+        return chat_response_from_model(await complete_model_call(provider, request, prepared=prepared_call))
 
     if on_token is None and on_event is None:
         return normalize_chat_response(
@@ -1734,9 +1744,14 @@ async def _chat_for_dag(
     async def attempt() -> ChatResponse:
         nonlocal content, emitted_tokens, response
         response = None
-        record_model_turn()
         if hasattr(provider, "stream") or hasattr(provider, "stream_chat"):
-            async for event in stream_model(provider, request):
+            from dagent.providers.model_io import request_image_count
+            if request_image_count(request):
+                events = provider_events(provider, request, stream=True, prepared=prepared_call)
+            else:
+                record_model_turn()
+                events = stream_model(provider, request, prepared=prepared_call)
+            async for event in events:
                 if event.type == "token" and event.content:
                     emitted_tokens = True
                     if getattr(event, "channel", "content") == "reasoning":
@@ -1751,7 +1766,7 @@ async def _chat_for_dag(
                         else None
                     )
         else:
-            response = chat_response_from_model(await complete_model(provider, request))
+            response = chat_response_from_model(await complete_model_call(provider, request, prepared=prepared_call))
         return response or ChatResponse(content=content)
 
     try:
@@ -2071,7 +2086,7 @@ def _thread_from_items(
     messages: list[ConversationItem], *, conversation_id: str, revision: int = 0,
     summary: ContextSummary | None = None,
 ) -> ConversationState:
-    return ConversationState(schema_version=5 if any(item_images(item) for item in messages) or (summary and summary.images) else 4,
+    return ConversationState(schema_version=6 if any(item_images(item) for item in messages) or (summary and summary.images) else 4,
                              id=conversation_id, revision=revision, summary=summary, items=tuple(messages))
 
 

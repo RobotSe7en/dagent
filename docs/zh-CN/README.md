@@ -7,6 +7,7 @@
 英文文档入口见 [docs/en/README.md](../en/README.md)。
 
 - [图片输入](images.md)：显式上传、工作区读取、MCP 图片回传和视觉上下文（自 0.11.4 起）。
+- [图片处理与预算](image-processing-and-budgets.md)：运行侧归一化、模型派生、尺寸估算与请求证据（0.11.6）。
 
 ## 从这里开始
 

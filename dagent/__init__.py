@@ -1,9 +1,10 @@
 """Reviewable DAG agent runtime SDK."""
 
-from dagent.schemas.images import ImageData, ImageInputPolicy
+from dagent.schemas.images import ImageData, ImageInputPolicy, ImageNormalizationPolicy, ImageRequestPolicy
 from dagent.schemas.conversation import ImageReference
 from dagent.agent import AutoAgent, DagAgent, ToolAgent
-from dagent.capabilities.images import ImageInputError
+from dagent.capabilities.images import (ImageInputError, ImageDecodeError, ImageSnapshotError,
+    ImageRequestLimitExceeded, ImageCheckpointUpgradeRequired)
 from dagent.capabilities import (
     SkillAmbiguousError,
     SkillEntry,
@@ -117,10 +118,12 @@ from dagent.schemas import (
     UserMessage,
 )
 
-__version__ = "0.11.5"
+__version__ = "0.11.6"
 
 __all__ = [
     "ImageData", "ImageInputPolicy", "ImageReference", "ImageInputError",
+    "ImageNormalizationPolicy", "ImageRequestPolicy", "ImageDecodeError", "ImageSnapshotError",
+    "ImageRequestLimitExceeded", "ImageCheckpointUpgradeRequired",
     "ToolContext", "UserInteractionClient", "UserInteractionOptions",
     "UserInteractionError", "UserInteractionCancelled", "UserInteractionUnsupported",
     "UserInteractionBusy", "UserInteractionResponseRejected", "UserInteractionFatalError",

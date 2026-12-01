@@ -29,8 +29,8 @@ result = await runner.run(
 `input=""`；`input=None` 仍表示既有的持久化续跑，不能携带新上传。
 
 支持 PNG、JPEG、WebP 和非动画 GIF。SDK 校验真实文件内容；显式声明的 `media_type`
-必须匹配。损坏文件、动画和不支持的格式会明确失败。首版保持原图字节，不自动缩放、
-转换格式或覆盖端点的 `detail` 默认值。
+必须匹配。损坏文件、动画和不支持的格式会明确失败。0.11.6 起统一使用运行侧归一化和
+确定性的请求派生，详见[图片处理与预算](image-processing-and-budgets.md)。
 
 显式视觉请求中，覆盖 `messages` 或 `input` 仍需保留已选图片及顺序，冲突会在生成前报错。
 其他参数覆盖优先级保持不变。
@@ -97,29 +97,24 @@ runner = dagent.Runner(
         max_image_pixels=40_000_000,
         max_images_per_request=16,
         max_total_image_bytes=100 * 1024 * 1024,
-        estimated_tokens_per_image=8192,
     ),
 )
 ```
 
-以上为默认值。SDK 优先使用明确覆盖图片 token 的计数器；没有可信计数时，普通请求使用
-可配置的每图估算，加上文字估算和安全余量，不把 Base64 长度作为文字 token 计算。
-每图估算属于规划值，不代表实际消耗或可靠上界。`ContextUsage.image_count` 和
-`estimated_image_tokens` 提供图片预算；无图时保留既有统计格式。
+以上为准入与请求总量默认限制。通用归一化与模型请求约束分别通过
+`ImageNormalizationPolicy`、`ImageRequestPolicy` 和
+`dagent.providers.ImageModelPolicy` 配置。默认尺寸、编码、透明度和模型 token 规则见
+[图片处理与预算](image-processing-and-budgets.md)。
 
-图片计数不可信时，SDK 仍保留服务器返回的上下文窗口限制，再使用本地视觉估算。
-存在覆盖图片的精确计数器时，即使每图估算超过窗口也会调用计数器，避免仅凭估算误拒绝请求。
+全部策略（包括 `cache_aware`）优先使用可信的完整图片精确计数，否则使用模型规则或
+随实际尺寸变化的 SDK 估算。保留输出预算、安全余量和稳定前缀规则，Base64 不计入文本。
+`ContextUsage.image_count`、`estimated_image_tokens` 提供视觉估算；请求的
+`ModelCallMetadata.image_budget` 记录实际使用的精度。缺少精确计数本身不会终止运行。
+估算不代表实际消耗，也不是所有模型的通用硬上界。
 
-图片数量和总字节限制针对每次模型请求。尚未摘要的旧图导致超限时，准备阶段先摘要可压缩的
-历史，再检查最终请求。发起当前运行的用户输入和最新的完整工具调用与结果组合仍受保护；如果仅这些
-输入就超过限制，会明确报错。单张图片的字节、像素和格式检查始终立即执行。legacy 策略的
-历史保留和摘要预算均计入视觉 token，必要时按完整工具调用与结果组合分批摘要。
-
-严格预算（包括 `chunked`、`cache_aware` 上下文策略）要求计数器同时声明 `exact=True`
-和 `includes_image_tokens=True`。普通 tokenize/render 返回值如果未证明覆盖图片，不能
-被视为精确视觉计数，这类请求在生成前失败。自定义计数器通过
-`dagent.providers.model_io.ModelTokenCount` 声明覆盖范围；实际计费仍取自 Provider 的
-`ModelTokenUsage`。
+图片数量和总字节限制针对实际派生图片。准备阶段先摘要可压缩的旧历史，再检查总量限制。
+当前输入和最新完整工具调用与结果仍受保护；确实无法容纳则明确失败。
+原始图片的格式、解码和单图限制在准入时检查。
 
 三种压缩策略均将被选中的图片内容发送给摘要模型。视觉摘要成功后保留快照引用；失败时
 不会用仅含元数据的兜底摘要替换图片，包括已为 `chunked`、`cache_aware` 启用引用兜底的
@@ -134,7 +129,7 @@ runner = dagent.Runner(
 两种读取都必须符合文件边界。迁移会话时应同时保留索引资源和图片快照。此前没有索引的
 视觉摘要会在准备上下文时自动生成索引。
 
-配置结果验证后，验证器会通过 v5 会话接收动态 DAG 节点返回的图片。
+配置结果验证后，验证器会通过 v6 会话接收动态 DAG 节点返回的图片。
 证据快照缺失或损坏时会抛出 `ImageInputError`，不会跳过验证。
 参见离线[图片验证示例](../../examples/image_validation.py)。
 
@@ -143,15 +138,17 @@ runner = dagent.Runner(
 上传到工作区的文件仍可修改。每次显式视觉输入保存独立的、按内容寻址的原始字节快照。
 修改或删除原路径不会改变历史视觉输入；再次调用 `read_image` 才查看新版本。
 
-`ImageReference` 包含带必需 SHA-256 的 `ContentReference`，以及媒体类型、字节数和图片
-尺寸。Runner 记录的消息、归一化工具结果和 checkpoint 保存引用，不包含 Base64。将会话迁移到其他
-工作区时，需要恢复快照资源。快照缺失或被修改会明确失败。无效视觉输入可捕获 `dagent.ImageInputError`，工具图片校验
-失败则移除被拒绝的图片工件，并记录为工具失败结果。执行开始后的图片上下文错误
-通过现有的 `result` 属性携带失败运行审计，恢复 DAG 审核时也会保留已完成的工作。
+`ImageReference` 描述归一化图片，`source` 保留不可变原始字节。消息、工具结果和
+checkpoint 保存引用，不包含 Base64。`ModelCallMetadata.request_images` 指向该次请求
+实际派生图片的不可变清单，包含尺寸、长度、SHA-256 和冻结请求指纹。
+历史请求预览必须以该清单为准。迁移工作区时恢复原图、归一化对象、派生图片、清单和
+摘要归档。证据缺失或损坏明确失败，图片错误继承 `ImageInputError`；执行开始后的失败
+保留既有失败运行审计。
 
-视觉会话使用 `ConversationState.schema_version=5`，纯文本会话仍为 v4。消费会话变更的
-宿主重建状态时，需要使用 `batch.conversation_schema_version`。图片快照沿用现有资源
-交付和 ACK 规则，长期存储及资源保留策略由宿主负责。
+视觉会话使用 V6、RunState V7、Plan/Checkpoint V10、会话变更 batch V3，纯文本格式不变。
+宿主通过 `batch.conversation_schema_version` 重建状态，发送前必须完成资源与 prepared
+模型调用观察的持久化 ACK。普通 V5 会话原 ID 导入；旧视觉 review checkpoint 明确拒绝。
+参见 [0.11.6 迁移说明](migration.md#0116)与[请求证据](image-processing-and-budgets.md)。
 
 离线接线示例：[上传](../../examples/image_uploads.py)、
 [读取工作区文件](../../examples/image_reading.py)、[MCP](../../examples/image_mcp.py)、

@@ -9,6 +9,7 @@ Simplified Chinese documentation is available at
 [docs/zh-CN/README.md](../zh-CN/README.md).
 
 - [Image Inputs](images.md): explicit uploads, workspace reads, MCP images and visual context (since 0.11.4).
+- [Image Processing and Budgets](image-processing-and-budgets.md): runtime normalization, model derivatives and request evidence (0.11.6).
 
 ## Start Here
 

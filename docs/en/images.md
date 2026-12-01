@@ -34,8 +34,8 @@ persistent-continuation meaning and cannot carry new uploads.
 
 PNG, JPEG, WebP and non-animated GIF are supported. SDK validation uses actual
 file contents; an explicitly supplied `media_type` must match. Corrupt files,
-animations and unsupported formats fail explicitly. Images are sent without
-automatic resizing, conversion or a `detail` override.
+animations and unsupported formats fail explicitly. Since 0.11.6, images share runtime normalization and deterministic model-request
+derivation; see [processing and budgets](image-processing-and-budgets.md).
 
 For an explicit visual request, overrides of `messages` or `input` must retain
 the selected images in order; conflicting overrides fail before generation.
@@ -108,37 +108,28 @@ runner = dagent.Runner(
         max_image_pixels=40_000_000,
         max_images_per_request=16,
         max_total_image_bytes=100 * 1024 * 1024,
-        estimated_tokens_per_image=8192,
     ),
 )
 ```
 
-These are the defaults. The SDK prefers counters that explicitly include image
-tokens. Otherwise ordinary requests use the configured per-image estimate plus
-the text estimate and safety margin. Base64 length is not counted as text.
-The per-image estimate is a planning value, not actual usage or a guaranteed
-upper bound. `ContextUsage.image_count` and `estimated_image_tokens` expose the
-visual budget; absent images leave released statistics unchanged.
+These admission and aggregate limits are defaults. Normalization and model request
+constraints are configured separately with `ImageNormalizationPolicy`,
+`ImageRequestPolicy` and `dagent.providers.ImageModelPolicy`.
+[Processing and budgets](image-processing-and-budgets.md) lists their defaults,
+encoding rules and model token configuration.
 
-Unverified image counts do not discard a server's discovered context window.
-The SDK keeps that limit while estimating the visual input locally. Available
-image-aware exact counters are called even when the per-image estimate exceeds
-the window; the estimate alone cannot prove that an image is too large.
+All strategies, including `cache_aware`, prefer a trusted complete image-aware
+exact count and otherwise use model rules or a dimension-dependent SDK estimate.
+They reserve output and safety margin, preserve stable-prefix rules, and exclude
+Base64 from text counts. `ContextUsage.image_count` and `estimated_image_tokens`
+expose the visual estimate; the request's `ModelCallMetadata.image_budget`
+records the precision used. A missing precise counter alone does not stop a run.
+An estimate is not actual usage or a universal upper bound.
 
-Image count and total-byte limits apply to each model request. When older
-unsummarized images exceed either limit, preparation first summarizes eligible
-history and then checks the final request. The initiating user input and latest
-atomic tool exchange remain protected; if those inputs alone exceed a limit,
-preparation fails explicitly. Single-image byte, pixel and format checks always
-run immediately. Legacy compaction includes visual tokens in retention and
-summary budgets, batching sources between complete tool exchanges when needed.
-
-Strict budgets, including `chunked` and `cache_aware` context strategies,
-require a counter declaring both `exact=True` and `includes_image_tokens=True`.
-A plain tokenizer/render response without that assurance cannot prove a visual
-budget; those requests fail before generation. Custom counters return
-`dagent.providers.model_io.ModelTokenCount` with this coverage declaration.
-Actual billing usage remains the provider's `ModelTokenUsage`.
+Image count and total-byte limits apply to the actual derived model input.
+Preparation summarizes eligible older history before rejecting aggregate limits.
+The initiating input and latest atomic tool exchange remain protected; inputs
+that cannot fit still fail explicitly. Source validation runs at admission.
 
 All three compaction strategies send selected image content to the summarizer.
 A successful visual summary preserves snapshot references. Failed visual summaries
@@ -159,7 +150,7 @@ alongside the image snapshots when restoring a conversation. Earlier visual
 summaries without an index acquire one during context preparation.
 
 Configured result validation also receives the images returned by dynamic DAG
-nodes in a v5 validator conversation. Missing or corrupt evidence raises
+nodes in a v6 validator conversation. Missing or corrupt evidence raises
 `ImageInputError` instead of skipping validation. See the offline
 [visual validation example](../../examples/image_validation.py).
 
@@ -170,20 +161,23 @@ has a separate content-addressed snapshot containing its original bytes.
 Editing or deleting the workspace file does not change earlier visual inputs;
 call `read_image` again to inspect a new version.
 
-`ImageReference` contains a `ContentReference` with a required SHA-256 digest,
-media type, byte length and image dimensions. Runner-recorded messages, normalized tool results
-and checkpoints carry references rather than Base64. Restore those snapshot
-resources when moving a conversation to a new workspace. Missing or modified
-snapshots fail explicitly. Catch `dagent.ImageInputError` for invalid visual inputs;
-invalid tool images become failed tool results with rejected image artifacts removed.
-Image context errors carry the existing failed-run audit through their `result`
-attribute once execution has started, including completed work when resuming DAG reviews.
+`ImageReference` identifies normalized bytes and keeps immutable original bytes
+in `source`. Messages, normalized tool results and checkpoints carry references,
+not Base64. `ModelCallMetadata.request_images` points to the immutable manifest
+of actual derivatives sent in that call, including size, length, SHA-256 and
+frozen request fingerprint. History previews for a call must use this manifest.
+Persist originals, normalized objects, derivatives, manifests and summary
+archives, and restore them within the new workspace boundary. Missing or
+modified evidence fails explicitly. Image failures derive from
+`ImageInputError`; failures after execution starts retain the failed-run audit.
 
-Visual conversations use `ConversationState.schema_version=5`; text-only
-conversations retain v4. Hosts applying conversation-change batches must use
-`batch.conversation_schema_version` when reconstructing state. Existing resource
-delivery and ACK rules also apply to image snapshots. Long-term storage and
-resource retention remain host responsibilities.
+Visual conversations use schema V6, RunState V7, Plan/Checkpoint V10 and
+conversation-change batch V3. Text-only formats stay unchanged. Hosts must use
+`batch.conversation_schema_version` when reconstructing state and acknowledge
+resources plus prepared model-call observations before dispatch. Ordinary V5
+conversations import under the same ID; old visual review checkpoints are
+rejected. See [0.11.6 migration](migration.md#0116) and
+[request evidence](image-processing-and-budgets.md#persist-actual-model-evidence).
 
 Offline wiring examples: [upload](../../examples/image_uploads.py),
 [read a file](../../examples/image_reading.py), [MCP](../../examples/image_mcp.py)

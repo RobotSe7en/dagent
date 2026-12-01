@@ -1,6 +1,8 @@
 """Images survive tool, compaction, persistence and review boundaries."""
 
+import asyncio
 import base64
+import json
 import hashlib
 from contextlib import closing
 from pathlib import Path
@@ -41,7 +43,7 @@ async def test_mcp_images_require_opt_in_and_reuse_artifact_storage(tmp_path, en
         result = await runner.run(agent(capabilities=[binding]), input="capture")
     tool_result = result.conversation.items[-2]
     assert len(tool_result.images) == int(enabled)
-    assert result.conversation.schema_version == (5 if enabled else 4)
+    assert result.conversation.schema_version == (6 if enabled else 4)
     if enabled:
         image = tool_result.images[0]
         assert sum(reference.path == image.reference.path for reference in tool_result.artifacts) == 1
@@ -87,7 +89,7 @@ async def test_review_restores_frozen_image_policy_and_snapshots(tmp_path):
 
     provider = MockProvider([ChatResponse(tool_calls=[ToolCall(id="action", name="tool_approve_action", arguments={})]),
                              ChatResponse(content="finished")])
-    frozen_policy = dagent.ImageInputPolicy(estimated_tokens_per_image=321)
+    frozen_policy = dagent.ImageInputPolicy(request_defaults=dagent.ImageRequestPolicy(max_dimension=6))
     with closing(dagent.Runner(provider=provider, workspace=tmp_path, image_input_policy=frozen_policy)) as runner:
         result = await runner.run(agent(capabilities=[approve_action], review="careful"), input="look and act",
                                   input_uploads=[dagent.ArtifactUpload("a.png", picture(), model_input="image")])
@@ -95,11 +97,18 @@ async def test_review_restores_frozen_image_policy_and_snapshots(tmp_path):
         saved = dagent.RunCheckpoint.model_validate_json(result.checkpoint.model_dump_json())
         decision = result.review.approve()
     (Path(saved.state.workspace_path) / "uploads/a.png").unlink()
+    # A changed deployment policy must not alter a suspended run, including
+    # the explicit absence of a model override in the frozen plan.
+    from dagent.providers import ImageModelPolicy
+    provider.image_policy = ImageModelPolicy(request=dagent.ImageRequestPolicy(max_dimension=100))
     with closing(dagent.Runner(provider=provider, workspace=tmp_path, capabilities=[approve_action],
-                              image_input_policy=dagent.ImageInputPolicy(estimated_tokens_per_image=999))) as runner:
+                              image_input_policy=dagent.ImageInputPolicy(request_defaults=dagent.ImageRequestPolicy(max_dimension=100)))) as runner:
         resumed = await runner.resume(decision, checkpoint=saved)
     assert resumed.output_text == "finished"
-    assert resumed.context_usage[-1].estimated_image_tokens == 321
+    assert resumed.context_usage[-1].estimated_image_tokens == 1856
+    manifest = resumed.conversation.items[-1].model_call.request_images
+    evidence = json.loads((Path(resumed.workspace_path) / manifest.path).read_text())
+    assert evidence["images"][0]["variant"]["image"]["width"] == 6
     assert resumed.plan.image_input_policy == frozen_policy
     dagent.RunResult.model_validate(resumed.model_dump(mode="json"))
 
@@ -121,21 +130,32 @@ async def test_missing_snapshot_returns_failed_audit_without_model_call(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_legacy_compaction_sees_image_and_keeps_recovery_reference(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("context_observability", [False, True])
+async def test_legacy_compaction_sees_image_and_keeps_recovery_reference(
+    tmp_path, stream, context_observability,
+):
     image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
     history = dagent.ConversationState(schema_version=5, items=(
         dagent.UserMessage(id="image", content="Analyze this. " * 500, images=(image,)),
         dagent.AssistantMessage(content="It contains a red square. " * 300),
     ))
-    provider = MockProvider([ChatResponse(content="The earlier image was red; inspect the saved snapshot for detail."),
+    provider = MockProvider([ChatResponse(content="The earlier image was red; inspect the saved snapshot for detail.")] * 2 + [
                              ChatResponse(content="continued")])
     provider.configured_context_window_tokens = 4096
     provider.max_output_tokens = 512
     with closing(dagent.Runner(provider=provider, workspace=tmp_path,
-                              image_input_policy=dagent.ImageInputPolicy(estimated_tokens_per_image=64))) as runner:
-        result = await runner.run(agent(context=dagent.ContextPolicy(compaction_trigger_ratio=.4,
-                                          summary_max_tokens=128)), input="continue", conversation=history,
-                                  workspace_path=tmp_path)
+                              image_input_policy=dagent.ImageInputPolicy(),
+                              context_observability=context_observability)) as runner:
+        target = agent(context=dagent.ContextPolicy(compaction_trigger_ratio=.4,
+                                                  summary_max_tokens=128))
+        kwargs = dict(input="continue", conversation=history, workspace_path=tmp_path)
+        if stream:
+            events = [event async for event in runner.stream(target, **kwargs)]
+            result = events[-1].data.result
+        else:
+            result = await runner.run(target, **kwargs)
+    assert result is not None and result.status == "completed"
     assert result.conversation.summary.images == (image,)
     compaction_input = provider.requests[0]["messages"][-1]["content"]
     assert compaction_input[-1]["type"] == "image_url"
@@ -186,8 +206,9 @@ async def test_strict_budget_does_not_trust_text_only_counter(tmp_path):
         result_store=ResultStore(tmp_path, ".runtime"), system_message={"content": "original"},
         chat=lambda request: pytest.fail("Unverified visual input must not be dispatched"),
     )
-    with pytest.raises(ImageInputError, match="counter"):
-        await compactor.compact(None, (dagent.UserMessage(content="describe", images=(image,)),), 256)
+    compactor.chat = lambda request: __import__("asyncio").sleep(0, result=summary_response(text_only_request(request)))
+    summary = await compactor.compact(None, (dagent.UserMessage(content="describe", images=(image,)),), 256)
+    assert summary.images == (image,)
 
 
 @pytest.mark.asyncio
@@ -215,10 +236,17 @@ async def test_persistence_delivers_snapshot_before_model_uses_it(tmp_path, auto
     from dagent.schemas.conversation_changes import ConversationChangeBatch
 
     snapshots = {}
+    prepared_calls = []
 
     class Provider(MockProvider):
         async def chat(self, *args, **kwargs):
-            assert any(reference.startswith(".runtime/images/") for reference in snapshots)
+            assert prepared_calls
+            manifest = json.loads(snapshots[prepared_calls[-1].request_images.path])
+            for occurrence in manifest["images"]:
+                variant = occurrence["variant"]
+                for blob in (variant["source"]["source"], variant["source"], variant["image"]):
+                    ref = blob["reference"]
+                    assert hashlib.sha256(snapshots[ref["path"]]).hexdigest() == ref["sha256"]
             return await super().chat(*args, **kwargs)
 
     batches = []
@@ -237,11 +265,14 @@ async def test_persistence_delivers_snapshot_before_model_uses_it(tmp_path, auto
                     assert hashlib.sha256(data).hexdigest() == resource.reference.sha256
                 snapshots[resource.reference.path] = data
             batches.append(batch)
+            prepared_calls.extend(observation.model_call for observation in batch.observations
+                if observation.type == "model_call" and observation.status == "prepared")
             await runner.acknowledge_changes(batch.run_id, batch.batch_id)
     assert batches[-1].status == "completed"
-    assert batches[-1].conversation_schema_version == 5
+    assert batches[-1].conversation_schema_version == 6
     user = next(record.item for batch in batches for record in batch.messages if isinstance(record.item, dagent.UserMessage))
-    restored = dagent.ConversationState(schema_version=5, items=(user,))
+    assert all(batch.schema_version == 3 for batch in batches)
+    restored = dagent.ConversationState(schema_version=6, items=(user,))
     assert restored.items[0].images[0].reference.path in snapshots
 
 
@@ -263,6 +294,7 @@ async def test_static_dag_agent_reads_only_declared_artifact(tmp_path):
                 dagent.ArtifactUpload("a.png", picture(), model_input="image")]})
     assert result.status == "completed"
     assert provider.requests[-1]["messages"][-1]["content"][-1]["type"] == "image_url"
+    assert result.plan.schema_version == 10
     dagent.RunResult.model_validate(result.model_dump(mode="json"))
 
 
@@ -276,7 +308,7 @@ async def test_visual_compaction_failure_keeps_source_conversation(tmp_path):
     ))
     async def fail(*args):
         raise RuntimeError("summarizer offline")
-    with image_policy_context(dagent.ImageInputPolicy(estimated_tokens_per_image=64)):
+    with image_policy_context(dagent.ImageInputPolicy()):
         with pytest.raises(ImageInputError, match="summarizer offline"):
             await ContextAssembler(context_window_tokens=4096, max_output_tokens=512).prepare(
                 conversation=conversation, system_message={"content": "help"}, policy=dagent.ContextPolicy(),
@@ -289,7 +321,7 @@ async def test_visual_compaction_failure_keeps_source_conversation(tmp_path):
 async def test_archived_images_survive_later_text_only_fallback(tmp_path):
     image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
     previous = dagent.ContextSummary(content="Earlier image was red.", source_item_count=2, images=(image,))
-    conversation = dagent.ConversationState(schema_version=5, summary=previous, items=(
+    conversation = dagent.ConversationState(schema_version=6, summary=previous, items=(
         dagent.UserMessage(content="text-only history"), dagent.AssistantMessage(content="confirmed"),
         dagent.UserMessage(content="continue"),
     ))
@@ -303,7 +335,7 @@ async def test_archived_images_survive_later_text_only_fallback(tmp_path):
     )
     assert method == "deterministic_fallback"
     assert updated.summary.images == (image,)
-    assert updated.schema_version == 5
+    assert updated.schema_version == 6
 
 
 @pytest.mark.asyncio
@@ -391,7 +423,6 @@ async def test_dynamic_planner_missing_image_preserves_failure_state(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cancelling_visual_stream_preserves_confirmed_resources(tmp_path):
-    import asyncio
     from dagent.providers import ChatStreamEvent
 
     class BlockingProvider(MockProvider):
@@ -413,9 +444,57 @@ async def test_cancelling_visual_stream_preserves_confirmed_resources(tmp_path):
                 elif event.type == "response.content.delta":
                     await runner.cancel(event.run_id)
     assert terminal.status == "cancelled"
-    assert terminal.conversation_schema_version == 5
+    assert terminal.conversation_schema_version == 6
     assert images
     assert Path(images[0].workspace_path, images[0].reference.path).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay_at", ["prepared", "started", "completed"])
+async def test_visual_compaction_excludes_model_call_acks_from_deadline(tmp_path, delay_at):
+    class Provider(MockProvider):
+        async def count_prepared(self, call):
+            return ModelTokenCount(count=512, exact=True, includes_image_tokens=True)
+
+        async def stream_prepared(self, call):
+            content = (summary_response(text_only_request(call.request)).content
+                       if call.request.purpose == "compaction" else "Seen.")
+            self._responses.append(ChatResponse(content=content))
+            async for event in super().stream_prepared(call):
+                yield event
+
+    image = save_image(dagent.ImageData.from_bytes(picture()), tmp_path)
+    history = dagent.ConversationState(schema_version=6, items=(
+        dagent.UserMessage(run_id="old", content="Look.", images=(image,)),
+        dagent.AssistantMessage(run_id="old", content="Seen."),
+    ))
+    provider = Provider()
+    observations = []
+    terminal = None
+    with closing(dagent.Runner(provider=provider, workspace=tmp_path,
+            image_input_policy=dagent.ImageInputPolicy(max_images_per_request=1))) as runner:
+        async with asyncio.timeout(10):
+            async for event in runner.stream(agent(context=dagent.ContextPolicy(
+                    compaction_strategy="chunked", compaction_timeout_seconds=1)),
+                    input="Continue.", conversation=history, workspace_path=tmp_path,
+                    input_uploads=[dagent.ArtifactUpload("new.png", picture("blue"), model_input="image")],
+                    persistence=dagent.StreamPersistenceOptions()):
+                assert event.type != "run.failed"
+                if event.type != "conversation.changed":
+                    continue
+                batch = event.data
+                for observation in batch.observations:
+                    if observation.type == "model_call" and observation.model_call.request_purpose == "compaction":
+                        observations.append(observation)
+                        if observation.status == delay_at:
+                            await asyncio.sleep(1.1)
+                if batch.status is not None:
+                    terminal = batch
+                assert await runner.acknowledge_changes(batch.run_id, batch.batch_id)
+    assert [observation.status for observation in observations] == ["prepared", "started", "completed"]
+    assert terminal.status == "completed"
+    assert terminal.context_usage[-1].compacted_items == 2
+    assert len(provider.requests) == 2
 
 
 def test_real_sandbox_image_transport(tmp_path):

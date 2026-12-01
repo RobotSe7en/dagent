@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 from dagent.schemas.conversation import (
     Attachment, CompactionState, ContentReference, ContextSummary, ConversationItem, ModelScope,
 )
-from dagent.schemas.context import ContextUsage
+from dagent.schemas.context import ContextUsage, ModelCallMetadata
 from dagent.schemas.results import ExecutionUsage, RunCheckpoint
 from dagent.schemas.retention import ResultRetention
 from dagent.schemas.run_trace import RunTraceError as RunError
@@ -91,8 +91,18 @@ class ConversationToolObservation(_ChangeModel):
         return payload
 
 
+class ConversationModelCallObservation(_ChangeModel):
+    type: Literal["model_call"] = "model_call"
+    call_id: str
+    origin: ConversationMessageOrigin
+    status: Literal["prepared", "started", "completed", "failed", "cancelled"]
+    request_fingerprint: str
+    model_call: ModelCallMetadata
+    error_type: str | None = None
+
+
 ConversationObservation: TypeAlias = Annotated[
-    ConversationResponseObservation | ConversationToolObservation,
+    ConversationResponseObservation | ConversationToolObservation | ConversationModelCallObservation,
     Field(discriminator="type"),
 ]
 
@@ -110,8 +120,8 @@ class ConversationChangeBatch(_ChangeModel):
     id equal to conversation_id. Internal audit records never change membership.
     """
 
-    schema_version: Literal[1, 2] = 1
-    conversation_schema_version: Literal[4, 5] | None
+    schema_version: Literal[1, 2, 3] = 1
+    conversation_schema_version: Literal[4, 5, 6] | None
     batch_id: str
     delivery_id: str
     sequence: int = Field(ge=1)
@@ -139,7 +149,7 @@ class ConversationChangeBatch(_ChangeModel):
             self.output_item_id, self.output_text, self.checkpoint,
         )):
             raise ValueError("Delivery metadata requires batch schema_version=2.")
-        if self.schema_version == 2:
+        if self.schema_version in (2, 3):
             if self.status is None and any(value is not None for value in (
                 self.usage, self.context_usage, self.error, self.output_item_id, self.output_text, self.checkpoint,
             )):

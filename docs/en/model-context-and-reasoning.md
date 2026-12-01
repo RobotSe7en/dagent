@@ -716,7 +716,8 @@ generation or the total task duration. Summary text is collected internally from
 a stream and is not emitted as the agent's answer. `compaction_timeout_seconds`
 defaults to `None`, adding no total deadline beyond the provider's request
 timeouts. Set it explicitly to bound the entire episode, including retries;
-increase the provider timeout separately for slow self-hosted models. Cancellation
+host persistence ACK waits, including model-call observations, are excluded.
+Increase the provider timeout separately for slow self-hosted models. Cancellation
 still propagates. Repeated unchanged failed sources are not resummarized every
 turn, and nonconverging replacements cannot create an unlimited summary loop.
 A source is recorded as failed only when the summarizer was reached: an invalid

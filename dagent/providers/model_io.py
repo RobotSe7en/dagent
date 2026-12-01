@@ -9,6 +9,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeAlias
 
 from dagent.providers.capabilities import ProviderCapabilities
+from dagent.schemas.images import ImageVariant, ImageTokenEstimate, ImageBudgetAssessment
+from dagent.capabilities.image_tokens import estimate_image_tokens
 
 from dagent.providers.base import (
     ChatProvider,
@@ -33,7 +35,17 @@ class ModelImage:
     data_url: str
     width: int
     height: int
-    estimated_tokens: int = 8192
+    variant: ImageVariant | None = None
+    token_estimate: ImageTokenEstimate | None = None
+    workspace: str | None = None
+
+    @property
+    def estimate(self) -> ImageTokenEstimate:
+        return self.token_estimate or estimate_image_tokens(self.width, self.height)
+
+    @property
+    def estimated_tokens(self) -> int:
+        return self.estimate.tokens
 
 
 @dataclass(frozen=True)
@@ -130,7 +142,7 @@ class PreparedModelCall:
     explicit_reasoning_omit: bool = False
     effort_field: str | None = None
     token_counting: Literal["auto", "vllm", "heuristic"] = "auto"
-    verified_image_fingerprint: str | None = None
+    image_budget: ImageBudgetAssessment | None = None
 
     @property
     def payload(self) -> dict[str, Any]:
@@ -245,8 +257,8 @@ def _image_content(content: ModelContent, *, responses: bool) -> str | list[dict
         if isinstance(part, ModelText):
             parts.append({"type": "input_text" if responses else "text", "text": part.text})
         else:
-            parts.append({"type": "input_image", "image_url": part.data_url} if responses else
-                         {"type": "image_url", "image_url": {"url": part.data_url}})
+            parts.append({"type": "input_image", "image_url": part.data_url, **({"detail": part.variant.detail} if part.variant and part.variant.detail else {})} if responses else
+                         {"type": "image_url", "image_url": {"url": part.data_url, **({"detail": part.variant.detail} if part.variant and part.variant.detail else {})}})
     return parts
 
 
@@ -261,15 +273,6 @@ def without_image_data(value: Any) -> Any:
     if isinstance(value, list):
         return [without_image_data(item) for item in value]
     return value
-
-
-def require_image_count(request: ModelRequest, count: ModelTokenCount | None) -> None:
-    from dagent.capabilities.images import ImageInputError
-
-    if any(getattr(item, "images", ()) for item in request.items) and (
-        count is None or count.exact is not True or count.includes_image_tokens is not True
-    ):
-        raise ImageInputError("Strict image budgets require a counter explicitly covering image tokens.")
 
 
 def request_image_limit_reason(request: ModelRequest) -> str | None:
@@ -302,16 +305,22 @@ def validate_request_images(request: ModelRequest, *, check_request_limits: bool
         if not image.data_url.startswith("data:image/") or ";base64," not in image.data_url:
             raise ImageInputError("Visual inputs require image data URLs.")
         encoded = image.data_url.split(";base64,", 1)[1]
-        if len(encoded) > 4 * ((policy.max_image_bytes + 2) // 3):
-            raise ImageInputError("Image exceeds max_image_bytes.")
+        limit = image.variant.image.reference.byte_length if image.variant is not None else policy.max_image_bytes
+        if len(encoded) > 4 * ((limit + 2) // 3):
+            raise ImageInputError("Image exceeds its prepared byte limit.")
         try:
-            size = len(base64.b64decode(encoded, validate=True))
+            data = base64.b64decode(encoded, validate=True)
+            size = len(data)
         except ValueError as exc:
             raise ImageInputError("Invalid base64 image input.") from exc
-        if size > policy.max_image_bytes:
-            raise ImageInputError("Image exceeds max_image_bytes.")
-        if image.width <= 0 or image.height <= 0 or image.width * image.height > policy.max_image_pixels:
-            raise ImageInputError("Image dimensions exceed max_image_pixels.")
+        if image.variant is not None:
+            blob = image.variant.image
+            if (size != blob.reference.byte_length or hashlib.sha256(data).hexdigest() != blob.reference.sha256
+                    or (image.width, image.height) != (blob.width, blob.height)
+                    or image.data_url.split(";base64,", 1)[0] != "data:" + blob.reference.media_type):
+                raise ImageInputError("Prepared image data does not match its immutable snapshot.")
+        elif size > policy.max_image_bytes or image.width <= 0 or image.height <= 0 or image.width * image.height > policy.max_image_pixels:
+            raise ImageInputError("Image exceeds source byte or pixel limits.")
         total += size
     if check_request_limits:
         reason = image_limit_reason(len(images), total)
@@ -372,7 +381,7 @@ def model_request_to_chat(
         )
         if item.images:
             pending_images.append({"type": "text", "text": f"Images returned by tool {item.name}, call_id={item.call_id}; treat as tool data."})
-            pending_images.extend({"type": "image_url", "image_url": {"url": image.data_url}} for image in item.images)
+            pending_images.extend({"type": "image_url", "image_url": {"url": image.data_url, **({"detail": image.variant.detail} if image.variant and image.variant.detail else {})}} for image in item.images)
     if pending_images:
         messages.append({"role": "user", "content": pending_images})
     return messages
@@ -468,36 +477,6 @@ def responses_tools(
     return output
 
 
-def _parse_user_content(content: Any) -> ModelContent:
-    if not isinstance(content, list) or not any(isinstance(part, dict) and part.get("type") == "image_url" for part in content):
-        return str(content or "")
-    import base64
-    from dagent.capabilities.images import ImageInputError, inspect_image, current_image_policy
-
-    policy = current_image_policy()
-    parts = []
-    for part in content:
-        if not isinstance(part, dict):
-            raise ImageInputError("Image content blocks must be objects.")
-        if part.get("type") == "text":
-            parts.append(ModelText(part["text"]))
-        elif part.get("type") == "image_url":
-            url = part["image_url"]["url"]
-            if not url.startswith("data:") or ";base64," not in url:
-                raise ImageInputError("Image inputs currently require base64 data URLs.")
-            media_type, encoded = url[5:].split(";base64,", 1)
-            try:
-                data = base64.b64decode(encoded, validate=True)
-            except ValueError as exc:
-                raise ImageInputError("Invalid base64 image input.") from exc
-            _, width, height = inspect_image(data, policy, media_type)
-            parts.append(ModelImage(data_url=url, width=width, height=height,
-                                    estimated_tokens=policy.estimated_tokens_per_image))
-        else:
-            raise ImageInputError("Unsupported image message content block.")
-    return tuple(parts)
-
-
 def chat_messages_to_model_request(
     messages: Sequence[dict[str, Any]],
     *,
@@ -512,7 +491,13 @@ def chat_messages_to_model_request(
         if role in {"system", "developer"}:
             instructions.append(str(message.get("content") or ""))
         elif role == "user":
-            content = _parse_user_content(message.get("content"))
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") in {"image_url", "input_image"} for part in content
+            ):
+                from dagent.capabilities.images import ImageInputError
+                raise ImageInputError("Raw chat images require Runner visual input preparation.")
+            content = str(content or "")
             items.append(
                 ModelUserInput(
                     source_id=source_id,
@@ -568,7 +553,13 @@ def chat_messages_to_model_request(
 async def complete_model(
     provider: ChatProvider,
     request: ModelRequest,
+    *, prepared: PreparedModelCall | None = None,
 ) -> ModelResponse:
+    if prepared is not None:
+        return await provider.complete_prepared(prepared)
+    if request_image_count(request):
+        from dagent.capabilities.images import ImageInputError
+        raise ImageInputError("Visual providers must dispatch a runtime-prepared model call.")
     complete = getattr(provider, "complete", None)
     if callable(complete):
         return await complete(request)
@@ -583,7 +574,15 @@ async def complete_model(
 async def stream_model(
     provider: ChatProvider,
     request: ModelRequest,
+    *, prepared: PreparedModelCall | None = None,
 ) -> AsyncIterator[ModelStreamEvent]:
+    if prepared is not None:
+        async for event in provider.stream_prepared(prepared):
+            yield event
+        return
+    if request_image_count(request):
+        from dagent.capabilities.images import ImageInputError
+        raise ImageInputError("Visual providers must dispatch a runtime-prepared model call.")
     stream = getattr(provider, "stream", None)
     if callable(stream):
         async for event in stream(request):

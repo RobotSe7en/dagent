@@ -278,6 +278,13 @@ uses `reasoning_content` for recognized official DeepSeek V4 endpoints/models,
 do not identify a proxy protocol; configure its documented field explicitly. Response parsing accepts both common output field
 names and normalizes them into `AssistantMessage.reasoning`.
 
+For visual input, 0.11.6 adds `Provider.image_policy` (`ImageModelPolicy`) and
+Runner's normalization/request defaults. A missing image-aware counter uses an
+honest visual estimate even with `cache_aware`; unsupported counting endpoints
+do not alone prevent visual generation. Malformed counting responses and
+explicit counter transport failures still surface as errors. See
+[Image Processing and Budgets](image-processing-and-budgets.md).
+
 `token_counting="auto"` uses vLLM `/tokenize` when advertised, including
 messages and tool schemas. It emits a warning and uses the deterministic
 heuristic when exact counting is unavailable. `"vllm"` makes a tokenize

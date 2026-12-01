@@ -7,7 +7,8 @@ Only a fully counted candidate is returned to the tool loop for transmission.
 from __future__ import annotations
 
 from dagent.capabilities.images import ImageInputError
-from dagent.providers.model_io import without_image_data, require_image_count
+from dagent.providers.model_io import without_image_data
+from dagent.providers.image_budget import validate_prepared_image_selection, complete_input_count, assess_image_call
 from dagent.providers.model_io import (
     request_image_count, text_only_request, request_image_limit_reason, validate_request_images,
 )
@@ -210,7 +211,8 @@ async def _prepare_context(
     compacted = active_compacted = 0
     method = "none"
     reason: str | None = None
-    prefix_break: str | None = None
+    image_upgraded = getattr(assembler, "_image_upgraded", False)
+    prefix_break: str | None = "image_pipeline_upgrade" if image_upgraded else None
     failed = compaction_progress.failed
     failed_records = compaction_progress.failed_records
     staged_records = compaction_progress.staged_records
@@ -252,7 +254,7 @@ async def _prepare_context(
         projected = working if candidate is None else candidate
         readable = (frozenset(item.id for item in _context_results(projected.items))
                     if files else frozenset())
-        request, projection = assembler._project(
+        request, projection = await asyncio.to_thread(assembler._project,
             system_message=system_message, conversation=projected, tools=tools,
             policy=policy, active_run_id=active_run_id, omitted_reasoning_ids=omitted,
             response_format=response_format, max_output_tokens=requested_output,
@@ -308,6 +310,7 @@ async def _prepare_context(
                         requested_output = inferred_output
                         return await project(force_count=force_count, candidate=candidate)
                     raise
+            validate_prepared_image_selection(request, prepared)
             # A wrapper may change the wire output limit during counting.
             output = prepared.effective_max_output_tokens
         else:
@@ -338,8 +341,7 @@ async def _prepare_context(
         assembler.context_window_tokens = window
         if purpose == "generation":
             assembler.last_valid_generation_context_window_tokens = window
-        if not image_overflow and not rejected:
-            require_image_count(request, count)
+        count = complete_input_count(request, count)
         if count is not None:
             raw = count.count
             exact = getattr(count, "exact", None) is True
@@ -360,7 +362,10 @@ async def _prepare_context(
                      if call is not None else {"instructions": state.request.instructions, "tools": state.request.tools})
     source_namespace = json.dumps({"fixed": fixed_payload, "base_url": getattr(call, "base_url", None),
                                   "instructions": state.request.instructions,
-                                  "protocol": getattr(call, "protocol", None), "summary_contract": 1},
+                                  "protocol": getattr(call, "protocol", None), "summary_contract": 1,
+                                  **({"images": [(image.variant.policy_fingerprint, image.estimate.rule_id, image.estimate.rule_version)
+                                      for item in state.request.items for image in getattr(item, "images", ()) if image.variant]}
+                                     if request_image_count(state.request) else {})},
                                  ensure_ascii=False, sort_keys=True)
 
     def summary_key() -> str | None:
@@ -382,6 +387,7 @@ async def _prepare_context(
             compaction_retain_tokens=max(1, math.floor(budget * policy.compaction_retain_ratio)),
             estimated_input_tokens=estimate,
             image_count=request_image_count(request),
+            image_pipeline_upgraded=image_upgraded,
             estimated_image_tokens=sum(image.estimated_tokens for item in request.items for image in getattr(item, "images", ())),
             system_tokens=assembler.token_counter.count_text(request.instructions),
             schema_tokens=assembler.token_counter.count_text(json.dumps(list(tools), ensure_ascii=False)),
@@ -406,7 +412,8 @@ async def _prepare_context(
             omitted_reasoning_items=projection.omitted_reasoning_items,
             omitted_reasoning_tokens=projection.omitted_reasoning_tokens,
             compaction_method=method, compaction_reason=reason,
-            count_precision="rendered" if source == "render" else
+            count_precision="exact" if request_image_count(request) and count is not None else
+                "rendered" if source == "render" else
                 "tokenized_estimate" if source == "tokenize" else "estimated",
             request_fingerprint=getattr(prepared, "fingerprint", None),
             prefix_break_reason=prefix_break,
@@ -792,5 +799,7 @@ async def _prepare_context(
         # No staged replacement is committed when the final request cannot fit.
         error._conversation = failure_snapshot()
         raise error
-    require_image_count(state.request, state.count)
+    if state.call is not None:
+        state = replace(state, call=assess_image_call(state.call, input_tokens=state.estimate,
+            window=state.window, margin=policy.token_safety_margin, count=state.count))
     return PreparedModelContext(request=state.request, conversation=working, usage=final_usage, prepared_call=state.call)

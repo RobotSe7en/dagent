@@ -21,6 +21,13 @@ Image APIs: `ImageData`, `ImageReference`, `ImageInputPolicy`, `ImageInputError`
 `ArtifactUpload.model_input`, and the default `tool.read_image` capability; see
 [Image Inputs](images.md).
 
+In 0.11.6, image configuration adds `ImageNormalizationPolicy` and
+`ImageRequestPolicy`; typed failures add `ImageDecodeError`, `ImageSnapshotError`,
+`ImageRequestLimitExceeded` and `ImageCheckpointUpgradeRequired` at the package
+root. `dagent.providers` exports `ImageModelPolicy`, `ImageTokenRule` and
+`ImageTokenEstimate`. Evidence contracts live in `dagent.schemas.images`.
+See [Image Processing and Budgets](image-processing-and-budgets.md).
+
 ## Common Starting Points
 
 | Task | Start with |

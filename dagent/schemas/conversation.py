@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, TypeAlias
 from uuid import uuid4
 
@@ -10,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 
 from dagent.schemas.context import ContextUsage, ModelCallMetadata, ModelTokenUsage
 from dagent.schemas.retention import ResultRetention
+from dagent.schemas.content import ContentReference, validate_relative_path as _validate_relative_path
+from dagent.schemas.images import ImageReference
 
 
 ModelScope = Literal["conversation", "router", "planner", "validator", "subagent", "compactor"]
@@ -32,51 +33,10 @@ class InlineContent(BaseModel):
     text: str = ""
 
 
-class ContentReference(BaseModel):
-    """Workspace-relative reference to normalized run output.
-
-    Tool output and data files are written best-effort without a digest, so
-    ``sha256`` is ``None`` for them; compaction archives still carry one.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    type: Literal["dagent_content_reference"] = "dagent_content_reference"
-    path: str = Field(min_length=1)
-    media_type: str = "application/octet-stream"
-    byte_length: int = Field(ge=0)
-    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    preview: str = ""
-
-    @model_validator(mode="after")
-    def validate_path(self) -> "ContentReference":
-        _validate_relative_path(self.path, label="Content reference")
-        return self
-
-
 StoredContent: TypeAlias = Annotated[
     InlineContent | ContentReference,
     Field(discriminator="type"),
 ]
-
-
-class ImageReference(BaseModel):
-    """A checked snapshot of the exact bytes submitted as visual input."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    type: Literal["image"] = "image"
-    reference: ContentReference
-    width: int = Field(gt=0)
-    height: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def validate_image(self) -> ImageReference:
-        if self.reference.sha256 is None:
-            raise ValueError("Image snapshots require a SHA-256 digest.")
-        if self.reference.media_type not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
-            raise ValueError("Unsupported image snapshot media type.")
-        return self
 
 
 class _ImageFields(BaseModel):
@@ -315,7 +275,7 @@ class ConversationState(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[4, 5] = 4
+    schema_version: Literal[4, 5, 6] = 4
     id: str = Field(default_factory=lambda: f"conversation_{uuid4().hex}")
     revision: int = Field(default=0, ge=0)
     summary: ContextSummary | None = None
@@ -335,7 +295,7 @@ class ConversationState(BaseModel):
             (self.summary and self.summary.images)
             or any(item_images(item) for item in self.items)
         ):
-            raise ValueError("Image conversations require schema_version=5.")
+            raise ValueError("Image conversations require schema_version=6.")
         item_ids = [item.id for item in self.items]
         if len(item_ids) != len(set(item_ids)):
             raise ValueError("Conversation item ids must be unique.")
@@ -355,7 +315,7 @@ def conversation_with_images(conversation: ConversationState) -> ConversationSta
         (conversation.summary and conversation.summary.images)
         or any(item_images(item) for item in conversation.items)
     ):
-        return conversation.model_copy(update={"schema_version": 5})
+        return conversation.model_copy(update={"schema_version": 6})
     return conversation
 
 
@@ -367,19 +327,6 @@ def stored_content_text(value: StoredContent) -> str:
     if isinstance(value, InlineContent):
         return value.text
     return value.preview
-
-
-def _validate_relative_path(value: str, *, label: str) -> None:
-    posix = PurePosixPath(value)
-    windows = PureWindowsPath(value)
-    if (
-        posix.is_absolute()
-        or windows.is_absolute()
-        or windows.drive
-        or any(part in {"", ".", ".."} for part in posix.parts)
-        or any(part in {"", ".", ".."} for part in windows.parts)
-    ):
-        raise ValueError(f"{label} path must be workspace-relative and traversal-free.")
 
 
 __all__ = [

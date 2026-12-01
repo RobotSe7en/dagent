@@ -32,9 +32,12 @@ from dagent.providers.cache_usage import (
     CacheChatCompletion, CacheChatCompletionChunk, CacheResponse,
     CacheResponseStreamEvent,
 )
+from dagent.schemas.images import ImageModelPolicy
+from dagent.providers.image_budget import validate_image_assessment
+
 from dagent.providers.model_io import (
     ModelCallMetadata,
-    ModelRequest, ModelToolResultInput, request_image_count, validate_request_images, require_image_count,
+    ModelRequest, ModelToolResultInput, request_image_count, validate_request_images,
     ModelResponse,
     ModelStreamEvent,
     ModelTokenCount,
@@ -232,6 +235,14 @@ class OpenAICompatibleProvider:
         self._window_probe_results: dict[tuple[str, str], int] = {}
         self.server_max_model_len: int | None = None
 
+    def estimate_image_tokens(self, width, height, policy):
+        """Optional extension: return a versioned estimate, or None for SDK rules."""
+        return None
+
+    @property
+    def image_policy(self):
+        return self.config.image_policy
+
     @property
     def context_window_source(self) -> Literal["configured", "server", "model", "fallback"]:
         if self.configured_context_window_tokens is not None:
@@ -296,7 +307,7 @@ class OpenAICompatibleProvider:
         return self._capabilities
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        if request.strict_context_budget:
+        if request.strict_context_budget or request_image_count(request):
             return await self.complete_prepared(await self.prepare_call(request))
         validate_request_images(request)
         capabilities = await self.inspect_capabilities()
@@ -306,7 +317,7 @@ class OpenAICompatibleProvider:
         return await self._chat_complete(request, capabilities, reason)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        if request.strict_context_budget:
+        if request.strict_context_budget or request_image_count(request):
             async for event in self.stream_prepared(await self.prepare_call(request, stream=True)):
                 yield event
             return
@@ -330,7 +341,7 @@ class OpenAICompatibleProvider:
         """Freeze effective provider arguments before budget checks and dispatch."""
 
         capabilities = await self.inspect_capabilities()
-        if request.strict_context_budget and self._effective_max_output_tokens(request) is None:
+        if (request.strict_context_budget or request_image_count(request)) and self._effective_max_output_tokens(request) is None:
             request = replace(
                 request,
                 max_output_tokens=_automatic_output_limit(self.context_window_tokens),
@@ -346,7 +357,7 @@ class OpenAICompatibleProvider:
         }
         # The OpenAI client applies extra_body as a final, shallow JSON overlay.
         payload.update(kwargs.get("extra_body") or {})
-        if request.strict_context_budget:
+        if request.strict_context_budget or request_image_count(request):
             self._validate_strict_projection(request, payload, protocol, capabilities)
             output_field, output_limit = _strict_output_limit(payload, protocol, capabilities)
             if bool(payload.get("stream", False)) != stream:
@@ -366,7 +377,7 @@ class OpenAICompatibleProvider:
             payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ProviderCapabilityError("Prepared model calls require JSON-compatible provider arguments.") from exc
-        return PreparedModelCall(
+        call = PreparedModelCall(
             request=request, protocol=protocol, stream=stream,
             kwargs_json=kwargs_json, payload_json=payload_json,
             metadata=metadata, capabilities=capabilities, provider_identity=id(self),
@@ -378,13 +389,18 @@ class OpenAICompatibleProvider:
             effort_field=mapping.field if mapping is not None else None,
             token_counting=self.config.token_counting,
         )
+        if request_image_count(request):
+            from dagent.capabilities.image_projection import record_image_manifest
+            call = record_image_manifest(call)
+        return call
 
     @staticmethod
     def _validate_image_projection(
         request: ModelRequest, kwargs: Mapping[str, Any],
         protocol: Literal["chat_completions", "responses"],
     ) -> None:
-        expected = tuple(image.data_url for item in request.items for image in getattr(item, "images", ()))
+        expected = tuple((image.data_url, image.variant.detail if image.variant else None)
+                         for item in request.items for image in getattr(item, "images", ()))
         if not expected:
             return
         body = dict(kwargs)
@@ -394,9 +410,9 @@ class OpenAICompatibleProvider:
             if isinstance(value, Mapping):
                 if value.get("type") == "image_url":
                     descriptor = value.get("image_url")
-                    yield descriptor.get("url") if isinstance(descriptor, Mapping) else None
+                    yield (descriptor.get("url"), descriptor.get("detail")) if isinstance(descriptor, Mapping) else None
                 elif value.get("type") == "input_image":
-                    yield value.get("image_url")
+                    yield (value.get("image_url"), value.get("detail"))
                 else:
                     for item in value.values():
                         yield from images(item)
@@ -465,11 +481,10 @@ class OpenAICompatibleProvider:
     async def _validate_image_call(self, call: PreparedModelCall) -> PreparedModelCall:
         validate_request_images(call.request)
         self._validate_image_projection(call.request, call.payload, call.protocol)
-        if (call.request.strict_context_budget and request_image_count(call.request)
-                and call.verified_image_fingerprint != call.fingerprint):
-            count = await self.count_prepared(call)
-            require_image_count(call.request, count)
-            call = replace(call, verified_image_fingerprint=call.fingerprint)
+        if request_image_count(call.request):
+            validate_image_assessment(call)
+            from dagent.capabilities.image_projection import validate_prepared_image_resources
+            await asyncio.to_thread(validate_prepared_image_resources, call)
         return call
 
     async def complete_prepared(self, call: PreparedModelCall) -> ModelResponse:
@@ -630,11 +645,11 @@ class OpenAICompatibleProvider:
         if call.token_counting == "heuristic":
             return None
         if self._is_deepseek_official:
-            if call.token_counting == "vllm":
+            if call.token_counting == "vllm" and not request_image_count(call.request):
                 raise ProviderTokenCountError("DeepSeek's official API does not provide vLLM token counting.")
             return None
         if call.capabilities.server_kind != "vllm":
-            if call.token_counting == "vllm":
+            if call.token_counting == "vllm" and not request_image_count(call.request):
                 raise ProviderTokenCountError("Strict vLLM counting requires an identified vLLM endpoint.")
             return None
         path = "/v1/responses/render" if call.protocol == "responses" else "/v1/chat/completions/render"
@@ -689,7 +704,7 @@ class OpenAICompatibleProvider:
                 raise render_error
             self._check_discovered_output_window(call, model_len)
             raise render_error
-        if call.token_counting == "vllm":
+        if call.token_counting == "vllm" and not request_image_count(call.request):
             raise ProviderTokenCountError("No compatible vLLM render/tokenize endpoint is available for the prepared request.")
         return None
 
@@ -1762,6 +1777,7 @@ class Provider(OpenAICompatibleProvider):
         timeout_seconds: float = 60,
         protocol: Literal["auto", "chat_completions", "responses"] = "auto",
         token_counting: Literal["auto", "vllm", "heuristic"] = "auto",
+        image_policy: ImageModelPolicy | None = None,
         chat_reasoning_field: Literal[
             "auto", "reasoning", "reasoning_content", "omit"
         ] = "auto",
@@ -1787,6 +1803,7 @@ class Provider(OpenAICompatibleProvider):
                 timeout_seconds=timeout_seconds,
                 protocol=protocol,
                 token_counting=token_counting,
+                image_policy=image_policy,
                 chat_reasoning_field=chat_reasoning_field,
                 reasoning_effort=reasoning_effort,
                 reasoning_mapping=reasoning_mapping,

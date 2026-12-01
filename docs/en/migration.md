@@ -5,7 +5,48 @@ that may require action when upgrading.
 
 ## Current Release Line
 
-The current stable package version is `0.11.5`.
+The current package version is `0.11.6`.
+
+## 0.11.6
+
+Pin the new immutable SDK artifact with `dagent-ai==0.11.6` once published;
+upgrade the Runtime environment/wheel and its lockfile together. Changing a
+control-plane dependency alone does not upgrade an already deployed Runtime.
+No Enterprise-specific SDK dependency is needed.
+
+Image behavior and formats change in this release. Text-only public contracts,
+ordinary files, capability authorization and MCP visual opt-in stay unchanged.
+For visual consumers:
+
+- Remove `ImageInputPolicy.estimated_tokens_per_image`. Configure request sizes
+  with `request_defaults` or `Provider.image_policy.request`, and known model
+  pricing with `ImageModelPolicy.token_rule`. Unknown models now use the
+  versioned dimension-dependent SDK estimate. Exact counts remain preferred.
+- Image preparation now normalizes and derives bytes automatically. The root
+  `ImageReference` describes normalized bytes; `source` preserves original
+  bytes. Use `ModelCallMetadata.request_images` for actual model image evidence
+  and historical previews. Persist its derivatives and manifest as resources.
+- Support Conversation V6, RunState V7, Plan/Checkpoint V10, visual change batch
+  V3 and visual compaction archive V2. Text-only versions remain V4/V6/V9/V2/V1.
+  V3 adds `observations[].type="model_call"` and prepared/started/terminal
+  statuses; persist and ACK these with resources before the model is called.
+- Pass an existing V5 conversation to the normal Runner continuation API with
+  its restored resources. It imports under the same ID; immutable old history
+  is not rewritten. Keep `cache_aware`; no new session is needed. The first
+  transformed prefix reports `image_pipeline_upgrade` and can miss the cache.
+- Finish pending **old visual review checkpoints** with 0.11.5 before upgrading.
+  They raise `ImageCheckpointUpgradeRequired` in 0.11.6. Ordinary old visual
+  conversations can continue; new visual checkpoints freeze image policies.
+- Custom providers must support prepared visual dispatch and preserve the
+  frozen payload, budget and image evidence. Low-level raw image calls without
+  runtime preparation are no longer supported.
+
+Do not install older SDKs against newly written visual records. Upgrade readers
+and persistence consumers before enabling the new Runtime. For a rollback,
+retain the old environment and immutable history and finish pending old runs
+there; new visual records require the new SDK. See
+[processing and budgets](image-processing-and-budgets.md) and the runnable
+[example](../../examples/image_processing.py).
 
 ## 0.11.5
 

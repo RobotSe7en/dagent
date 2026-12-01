@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,7 +21,7 @@ from dagent.schemas.conversation_changes import (
     ConversationCompactionStateReplacement, ConversationContextChange,
     ConversationItemPlacement, ConversationMessageChange, ConversationMessageOrigin,
     ConversationObservation, ConversationResourceReady, ConversationSummaryReplacement,
-    ConversationResponseObservation, ConversationToolObservation,
+    ConversationResponseObservation, ConversationToolObservation, ConversationModelCallObservation,
 )
 from dagent.schemas.results import ExecutionUsage, LoopStatus
 from dagent.schemas.retention import ResultRetention
@@ -56,6 +56,19 @@ class ChangeScope:
 
 
 _CURRENT: ContextVar[ChangeScope | None] = ContextVar("dagent_conversation_changes", default=None)
+_PERSISTENCE_WAIT: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "dagent_persistence_wait", default=None,
+)
+
+
+@contextmanager
+def persistence_wait_scope(pause: Callable[[], AbstractContextManager[None]]) -> Iterator[None]:
+    """Suspend an active model budget while the host acknowledges a batch."""
+    token = _PERSISTENCE_WAIT.set(pause)
+    try:
+        yield
+    finally:
+        _PERSISTENCE_WAIT.reset(token)
 
 
 def current_changes() -> ChangeScope | None:
@@ -209,7 +222,9 @@ class ConversationChangePublisher:
                 terminal_error = RunTraceError(code="SdkRunFailed", message="SDK run failed.")
             self.delivery.sequence += 1
             batch = ConversationChangeBatch(
-                schema_version=2,
+                schema_version=(3 if (after is not None and after.schema_version == 6)
+                    or any(isinstance(o, ConversationModelCallObservation) for o in observations)
+                    or (result is not None and result.plan is not None and result.plan.schema_version == 10) else 2),
                 conversation_schema_version=after.schema_version if after else None,
                 batch_id=f"{self.delivery_id}:{self.delivery.sequence}", delivery_id=self.delivery_id,
                 sequence=self.delivery.sequence, conversation_id=after.id if after else None,
@@ -222,7 +237,9 @@ class ConversationChangePublisher:
                 output_item_id=output_id, output_text=output_text,
                 checkpoint=result.checkpoint if result is not None and status == "awaiting_review" else None,
             )
-            cancelled = await self.delivery.publish(batch)
+            pause = _PERSISTENCE_WAIT.get()
+            with pause() if pause is not None else nullcontext():
+                cancelled = await self.delivery.publish(batch)
             self.conversation = after
             self._messages.update(selected)
             with self._resource_lock:
@@ -471,3 +488,13 @@ def repair_open_tool_group(state: ConversationState) -> ConversationState:
     removed = {assistant.id, *(item.id for item in results)}
     return state.model_copy(update={"items": tuple(item for item in state.items if item.id not in removed),
                                     "revision": state.revision + 1})
+
+
+async def publish_model_call(call_id, prepared, status, error=None):
+    scope = current_changes()
+    if scope is None or not scope.publisher.run_id or prepared is None or prepared.metadata.request_images is None:
+        return
+    observation = ConversationModelCallObservation(call_id=call_id, origin=scope.origin,
+        status=status, request_fingerprint=prepared.fingerprint, model_call=prepared.metadata,
+        error_type=type(error).__name__ if error is not None else None)
+    await scope.publisher.publish(observations=(observation,))

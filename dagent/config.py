@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator, model_serializer
 
 from dagent.schemas.capability import validate_capability_id_segment
 from dagent.schemas.context import ReasoningEffort
+from dagent.schemas.images import ImageModelPolicy
 from dagent.schemas.results import PlannerFrontend
 from dagent.schemas.sandbox import SandboxConfig
 
@@ -74,6 +75,7 @@ class ProviderConfig(BaseModel):
     timeout_seconds: float = 60
     protocol: ProtocolMode = "auto"
     token_counting: TokenCountingMode = "auto"
+    image_policy: ImageModelPolicy | None = None
     chat_reasoning_field: ChatReasoningField = "auto"
     reasoning_effort: ReasoningEffort | None = None
     reasoning_mapping: dict[Literal["chat_completions", "responses"], ReasoningMapping] | None = None
@@ -84,6 +86,13 @@ class ProviderConfig(BaseModel):
     extra_body: dict[str, Any] = Field(default_factory=dict)
     context_window_tokens: int | None = Field(default=None, ge=1024)
     max_output_tokens: int | None = Field(default=None, ge=1)
+
+    @model_serializer(mode="wrap")
+    def serialize_image_policy(self, serializer):
+        payload = serializer(self)
+        if self.image_policy is None:
+            payload.pop("image_policy", None)
+        return payload
 
     @model_validator(mode="after")
     def validate_model_limits(self) -> "ProviderConfig":

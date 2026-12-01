@@ -7,6 +7,10 @@ from typing import Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
+from dagent.schemas.content import ContentReference
+from dagent.schemas.images import ImageBudgetAssessment
+
+
 DEFAULT_CONTEXT_WINDOW_TOKENS = 131072
 
 
@@ -89,6 +93,7 @@ class ContextUsage(BaseModel):
     compaction_retain_tokens: int = Field(ge=1)
     estimated_input_tokens: int = Field(ge=0)
     image_count: int = Field(default=0, ge=0)
+    image_pipeline_upgraded: bool = False
     estimated_image_tokens: int = Field(default=0, ge=0)
     system_tokens: int = Field(default=0, ge=0)
     schema_tokens: int = Field(default=0, ge=0)
@@ -116,13 +121,15 @@ class ContextUsage(BaseModel):
     compacted_active_run_items: int = Field(default=0, ge=0)
     compaction_method: Literal["none", "model", "deterministic_fallback", "reference_fallback"] = "none"
     compaction_reason: str | None = None
-    count_precision: Literal["rendered", "tokenized_estimate", "estimated"] | None = None
+    count_precision: Literal["rendered", "tokenized_estimate", "estimated", "exact"] | None = None
     request_fingerprint: str | None = None
-    prefix_break_reason: Literal["compaction", "emergency_result_reference"] | None = None
+    prefix_break_reason: Literal["compaction", "emergency_result_reference", "image_pipeline_upgrade"] | None = None
 
     @model_serializer(mode="wrap")
     def serialize_budget_details(self, serializer):
         payload = serializer(self)
+        if not self.image_pipeline_upgraded:
+            payload.pop("image_pipeline_upgraded", None)
         if not self.image_count:
             payload.pop("image_count", None)
             payload.pop("estimated_image_tokens", None)
@@ -213,6 +220,16 @@ class ModelCallMetadata(BaseModel):
     finish_reason: str | None = None
     response_status: str | None = None
     attempts: tuple[ModelCallAttempt, ...] = ()
+    request_images: ContentReference | None = None
+    image_budget: ImageBudgetAssessment | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_image_evidence(self, serializer):
+        payload = serializer(self)
+        for name in ("request_images", "image_budget"):
+            if getattr(self, name) is None:
+                payload.pop(name, None)
+        return payload
 
 
 class ContextWindowExceeded(RuntimeError):

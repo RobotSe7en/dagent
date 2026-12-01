@@ -14,9 +14,9 @@ from typing import Any
 from dagent.profiles import AgentProfile
 from dagent.providers import ChatProvider, ChatResponse
 from dagent.providers.base import normalize_chat_response
-from dagent.providers.model_io import chat_response_from_model, complete_model
+from dagent.providers.model_io import chat_response_from_model
 from dagent.harness_runtime.context import ContextAssembler
-from dagent.harness_runtime.execution_usage import record_model_turn
+from dagent.harness_runtime.model_observation import complete_model_call
 from dagent.harness_runtime.llm_retry import run_with_llm_retries
 from dagent.schemas import AssistantMessage, ContextPolicy, ContextUsage, ConversationState, UserMessage
 from dagent.state import PromptBuilder, PromptRequest
@@ -49,7 +49,11 @@ class ProfiledAgent:
             model_context_window_tokens=getattr(
                 provider, "model_context_window_tokens", None,
             ),
+            request_preparer=getattr(provider, "prepare_call", None),
+            prepared_token_counter=getattr(provider, "count_prepared", None),
             request_token_counter=getattr(provider, "count_tokens", None),
+            image_model_policy=getattr(provider, "image_policy", None),
+            image_token_estimator=getattr(provider, "estimate_image_tokens", None),
             request_reasoning_field=getattr(
                 provider,
                 "context_reasoning_field",
@@ -98,8 +102,7 @@ class ProfiledAgent:
         )
 
         async def chat_attempt() -> ChatResponse:
-            record_model_turn()
-            return chat_response_from_model(await complete_model(self.provider, prepared.request))
+            return chat_response_from_model(await complete_model_call(self.provider, prepared.request, prepared=prepared.prepared_call))
 
         await publish_messages(prepared.conversation.items)
         await flush_resources()

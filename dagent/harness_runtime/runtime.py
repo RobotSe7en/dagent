@@ -49,7 +49,7 @@ from dagent.harness_runtime.result_storage import ResultStore
 from dagent.schemas.conversation import ResultObservation, ToolResultMessage
 from dagent.harness_runtime.dag_builder import validate_dag_input
 from dagent.harness_runtime.dag_executor import DAGExecutor
-from dagent.harness_runtime.execution_usage import record_model_turn
+from dagent.harness_runtime.model_observation import complete_model_call
 from dagent.harness_runtime.llm_retry import run_with_llm_retries
 from dagent.harness_runtime.artifacts import (
     ArtifactUpload,
@@ -67,7 +67,7 @@ from dagent.harness_runtime.steering import (
 from dagent.review import ReviewLevel
 from dagent.providers import ChatProvider, ChatResponse
 from dagent.providers.base import normalize_chat_response
-from dagent.providers.model_io import chat_response_from_model, complete_model
+from dagent.providers.model_io import chat_response_from_model
 from dagent.result import RunResult
 from dagent.schemas import (
     AssistantMessage,
@@ -476,13 +476,14 @@ class HarnessRuntime:
             selected = [upload for upload in input_uploads or [] if upload.model_input == "image"]
             if len(selected) > policy.max_images_per_request:
                 raise ImageInputError("Request exceeds max_images_per_request.")
-            if sum(len(upload.content) for upload in selected) > policy.max_total_image_bytes:
-                raise ImageInputError("Request exceeds max_total_image_bytes.")
             conversation = conversation or ConversationState()
             visual_workspace = self._workspace_path_for_run(workspace_root, conversation.id, workspace_path=workspace_path)
-            visual_images = tuple(save_image(ImageData.from_bytes(upload.content, media_type=upload.media_type),
-                                             visual_workspace)
-                                  for upload in input_uploads or [] if upload.model_input == "image")
+            if conversation.schema_version == 5:
+                from dagent.harness_runtime.images import upgrade_image_conversation
+                conversation = await asyncio.to_thread(upgrade_image_conversation, conversation, visual_workspace)
+            visual_images = await asyncio.to_thread(lambda: tuple(
+                save_image(ImageData.from_bytes(upload.content, media_type=upload.media_type), visual_workspace)
+                for upload in selected))
             early_run_id = run_id or (_new_run_id_for_mode("tool") if persistent else None)
             early_input = _uploaded_input_message(input_uploads or [], visual_workspace,
                                                    user_request, early_run_id, visual_images)
@@ -819,7 +820,7 @@ class HarnessRuntime:
         prepared = await self.tool_agent.context_assembler.prepare(
             system_message={"role": "system", "content": _ROUTE_SYSTEM_PROMPT},
             conversation=ConversationState(
-                schema_version=5 if images else 4,
+                schema_version=6 if images else 4,
                 items=(
                     UserMessage(
                         content=message,
@@ -833,11 +834,7 @@ class HarnessRuntime:
         )
 
         async def chat_attempt() -> ChatResponse:
-            if images:
-                from dagent.harness_runtime.conversation_changes import flush_resources
-                await flush_resources()
-            record_model_turn()
-            return chat_response_from_model(await complete_model(self.provider, prepared.request))
+            return chat_response_from_model(await complete_model_call(self.provider, prepared.request, prepared=prepared.prepared_call))
 
         route_message_id = f"msg_{uuid4().hex}" if current_changes() is not None else None
         try:

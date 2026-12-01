@@ -370,6 +370,10 @@ class AgentCapabilityProvider:
                     provider, "model_context_window_tokens", None,
                 ),
                 request_token_counter=getattr(provider, "count_tokens", None),
+                request_preparer=getattr(provider, "prepare_call", None),
+                prepared_token_counter=getattr(provider, "count_prepared", None),
+                image_model_policy=getattr(provider, "image_policy", None),
+                image_token_estimator=getattr(provider, "estimate_image_tokens", None),
                 request_reasoning_field=getattr(
                     provider,
                     "context_reasoning_field",

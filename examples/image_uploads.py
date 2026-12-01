@@ -29,7 +29,7 @@ async def main() -> None:
                 dagent.ArtifactUpload("after.png", sample_image("blue"), model_input="image"),
             ],
         )
-        assert result.conversation.schema_version == 5
+        assert result.conversation.schema_version == 6
         assert result.context_usage[-1].image_count == 2
         print(result.output_text)
 
