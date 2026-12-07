@@ -1,5 +1,7 @@
 """Inspect reasoning mappings with a simulated endpoint, entirely offline.
 
+Send structured formats even when the endpoint omits their OpenAPI declarations.
+
 Run: uv run python -m examples.reasoning_mapping
 """
 
@@ -13,12 +15,13 @@ from openai import AsyncOpenAI
 
 import dagent
 from dagent.config import ReasoningMapping
+from dagent.providers import StructuredOutputFormat
 from dagent.providers.model_io import ModelRequest, ModelUserInput
 
 
 def endpoint(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/openapi.json":
-        # This endpoint does not advertise built-in effort controls.
+        # This endpoint advertises neither built-in effort nor structured output.
         return httpx.Response(200, json={"paths": {
             path: {"post": {"requestBody": {"content": {"application/json": {
                 "schema": {"properties": {"messages": {}, "input": {}}},
@@ -29,12 +32,16 @@ def endpoint(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"version": "offline-example"})
     payload = json.loads(request.content)
     assert "include_reasoning" not in payload
+    if "response_format" in payload:
+        assert payload["response_format"]["json_schema"]["name"] == "answer"
+    if "text" in payload:
+        assert payload["text"]["format"]["name"] == "answer"
     if request.url.path.endswith("/responses"):
         return httpx.Response(200, json={
             "id": "response-example", "object": "response", "created_at": 0,
             "status": "completed", "output": [{
                 "type": "message", "id": "message-example", "role": "assistant",
-                "content": [{"type": "output_text", "text": "done", "annotations": []}],
+                "content": [{"type": "output_text", "text": '{"ok": true}', "annotations": []}],
             }],
         })
     assert payload["custom_reasoning"]["level"] in {"deep", "low"}
@@ -43,7 +50,7 @@ def endpoint(request: httpx.Request) -> httpx.Response:
         "id": "chat-example", "object": "chat.completion", "created": 0,
         "model": "private-model", "choices": [{
             "index": 0, "finish_reason": "stop",
-            "message": {"role": "assistant", "content": "done"},
+            "message": {"role": "assistant", "content": '{"ok": true}'},
         }],
     })
 
@@ -71,8 +78,14 @@ async def main() -> None:
                     instructions="Be helpful.",
                     items=(ModelUserInput(source_id="example", content="Hello"),),
                     reasoning_effort=effort, purpose=purpose,
+                    response_format=StructuredOutputFormat(name="answer", schema={
+                        "type": "object", "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"], "additionalProperties": False,
+                    }) if purpose == "generation" else None,
                 ))
                 metadata = response.metadata
+                if purpose == "generation":
+                    assert json.loads(response.content) == {"ok": True}
                 assert metadata is not None
                 assert metadata.effective_reasoning_effort == (
                     "low" if purpose == "compaction" else

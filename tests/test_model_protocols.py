@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -23,6 +24,7 @@ from dagent.providers.model_io import (
     ModelToolResultInput,
     ModelUserInput,
 )
+from tests.test_request_reasoning import completion_response
 
 
 def _openapi(*, responses_output: bool = True, tokenize: bool = True) -> dict:
@@ -430,16 +432,6 @@ async def test_auto_uses_chat_when_only_chat_supports_output_limit() -> None:
     [
         ("tools", _request()),
         ("reasoning", _request()),
-        (
-            "text",
-            replace(
-                _simple_request(),
-                response_format=StructuredOutputFormat(
-                    name="answer",
-                    schema={"type": "object"},
-                ),
-            ),
-        ),
     ],
 )
 async def test_auto_uses_chat_when_responses_lacks_request_capability(
@@ -467,10 +459,75 @@ async def test_auto_uses_chat_when_responses_lacks_request_capability(
     assert response.metadata is not None
     assert response.metadata.protocol == "chat_completions"
     assert response.metadata.fallback_reason is not None
-    assert (
-        missing_field.replace("text", "structured_output")
-        in response.metadata.fallback_reason
+    assert missing_field in response.metadata.fallback_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["auto", "chat_completions", "responses"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_structured_output_is_sent_without_openapi_declaration(
+    protocol: str, stream: bool, prepared: bool,
+) -> None:
+    spec = _openapi()
+    spec["components"]["schemas"]["ChatRequest"]["properties"].pop("response_format")
+    spec["paths"]["/v1/responses"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["properties"].pop("text")
+    selected_protocol = "chat_completions" if protocol == "chat_completions" else "responses"
+    posts = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=(
+                spec if request.url.path == "/openapi.json" else {"version": "test"}
+            ))
+        posts.append(request)
+        return completion_response(selected_protocol, stream)
+
+    response_format = StructuredOutputFormat(
+        name="answer", description="A structured answer.",
+        schema={"type": "object", "properties": {"answer": {"type": "string"}},
+                "required": ["answer"], "additionalProperties": False},
     )
+    request = replace(_simple_request(), response_format=response_format)
+    async with AsyncOpenAI(
+        api_key="synthetic", base_url="http://model.test/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    ) as client:
+        provider = OpenAICompatibleProvider(
+            ProviderConfig(base_url="http://model.test/v1", model="test", protocol=protocol),
+            client=client,
+        )
+        capabilities = await provider.inspect_capabilities()
+        assert capabilities.chat_completions.structured_output == "unsupported"
+        assert capabilities.responses.structured_output == "unsupported"
+        if prepared:
+            call = await provider.prepare_call(request, stream=stream)
+        if stream:
+            events = [event async for event in (
+                provider.stream_prepared(call) if prepared else provider.stream(request)
+            )]
+            response = events[-1].response
+        else:
+            response = await (provider.complete_prepared(call) if prepared else provider.complete(request))
+
+    assert len(posts) == 1
+    assert posts[0].url.path == (
+        "/v1/chat/completions" if selected_protocol == "chat_completions" else "/v1/responses"
+    )
+    payload = json.loads(posts[0].content)
+    expected = {
+        "name": response_format.name, "description": response_format.description,
+        "schema": response_format.schema, "strict": response_format.strict,
+    }
+    if selected_protocol == "chat_completions":
+        assert payload["response_format"] == {"type": "json_schema", "json_schema": expected}
+    else:
+        assert payload["text"] == {"format": {"type": "json_schema", **expected}}
+    assert response is not None
+    assert response.metadata is not None
+    assert response.metadata.protocol == selected_protocol
 
 
 @pytest.mark.asyncio

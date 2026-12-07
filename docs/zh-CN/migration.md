@@ -6,6 +6,13 @@
 
 当前包版本为 `0.11.6`。
 
+## Unreleased
+
+structured output 能力声明不再作为发送请求的门槛，无需修改配置。`auto` 模式不再因
+缺少该声明而从 Responses 改选 Chat；服务需要 Chat 时，请显式设置
+`protocol="chat_completions"`。请求的格式仍会发送，服务端错误直接返回，不换协议重试。
+其他能力检查继续执行。
+
 ## 0.11.6
 
 新版本发布后固定使用不可变 SDK 构建 `dagent-ai==0.11.6`，同步升级 Runtime 环境或

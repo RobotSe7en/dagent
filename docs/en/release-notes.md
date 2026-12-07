@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased — structured-output requests without capability gating
+
+Send requested structured-output formats even when OpenAPI does not declare
+them. `structured_output` remains in capability reports, but no longer blocks
+generation or changes protocol selection. Other capability checks and existing
+planner result validation remain in place. See [migration notes](migration.md#unreleased).
+
 ## 0.11.6 — runtime image preparation and estimated visual budgets
 
 Add shared original admission/normalization and cached model-specific image

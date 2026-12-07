@@ -201,9 +201,13 @@ provider = dagent.Provider(
 构造 provider 不会访问网络。第一次模型调用、精确 token 计数，或显式调用
 `await provider.inspect_capabilities()` 时，provider 会读取 vLLM 的
 `/openapi.json` 与 `/version`，并缓存类型化能力报告。`protocol="auto"` 只有在 Responses
-满足当前请求所需的 tools、streaming、structured output 与 reasoning 能力时才优先使用
+满足当前请求所需的 tools、streaming、输出限制与 reasoning 能力时才优先使用
 它；否则在 Chat 满足请求时选择 Chat。探测没有结论时会发出 warning 并使用 Chat。
 显式协议不会 fallback；一次 POST 失败后也绝不会换协议重试。
+
+structured output 的能力声明只用于报告，不拦截请求，也不影响协议选择。请求的 JSON
+Schema 仍映射到 Chat 的 `response_format` 或 Responses 的 `text.format`；服务端拒绝时
+将错误返回调用方。规划器原有的返回结果校验继续执行；普通 tool loop 不做 DAG schema 校验。
 
 两个协议都按无状态方式使用：每次调用发送本次选定的完整上下文。Responses 始终设置
 `store=False`，不使用 `previous_response_id` 或加密 reasoning content。

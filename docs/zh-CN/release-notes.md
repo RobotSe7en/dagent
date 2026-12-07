@@ -1,5 +1,11 @@
 # 版本说明
 
+## 未发布：移除 structured output 能力拦截
+
+即使 OpenAPI 未声明 structured output，也会发送请求指定的结构化输出格式。
+能力报告保留 `structured_output`，但它不再拦截生成请求或影响协议选择。
+其他能力检查和规划器原有的返回结果校验继续执行。参见[迁移说明](migration.md#unreleased)。
+
 ## 0.11.6：运行侧图片派生与视觉预算估算
 
 上传、Python/MCP 工具、read_image、沙箱与 DAG 角色共用原图准入/归一化和缓存的模型

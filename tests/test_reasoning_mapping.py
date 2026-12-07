@@ -289,7 +289,7 @@ async def test_nested_body_overrides_merge_and_metadata_reads_final_wire():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
-@pytest.mark.parametrize("missing", ["tools", "streaming", "structured_output", "reasoning", "endpoint", "output_limit"])
+@pytest.mark.parametrize("missing", ["tools", "streaming", "reasoning", "endpoint", "output_limit"])
 async def test_mapping_does_not_bypass_other_capabilities(protocol, missing):
     spec = _schema_without_reasoning()
     path = "/v1/responses" if protocol == "responses" else "/v1/chat/completions"
@@ -297,7 +297,6 @@ async def test_mapping_does_not_bypass_other_capabilities(protocol, missing):
                   if protocol == "responses" else spec["components"]["schemas"]["ChatRequest"]["properties"])
     field = {
         "tools": "tools", "streaming": "stream",
-        "structured_output": "text" if protocol == "responses" else "response_format",
         "output_limit": "max_output_tokens" if protocol == "responses" else "max_completion_tokens",
     }.get(missing)
     if field:
@@ -312,9 +311,6 @@ async def test_mapping_does_not_bypass_other_capabilities(protocol, missing):
             "properties": {"role": {}, "content": {}, "tool_calls": {}},
         }}
     request = _request() if missing in {"tools", "reasoning"} else _simple_request()
-    if missing == "structured_output":
-        from dagent.providers import StructuredOutputFormat
-        request = replace(request, response_format=StructuredOutputFormat(name="answer", schema={"type": "object"}))
     if missing == "output_limit":
         request = replace(request, max_output_tokens=128)
     async with _endpoint(
