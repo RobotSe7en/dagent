@@ -4,9 +4,12 @@
 
 ## 当前发布线
 
-当前包版本为 `0.11.6`。
+当前包版本为 `0.11.7`。
 
-## Unreleased
+## 0.11.7
+
+使用 `pip install --upgrade 'dagent-ai==0.11.7'` 从 0.11.6 升级。
+公开签名、配置形状和持久化 schema 保持不变。
 
 structured output 能力声明不再作为发送请求的门槛，无需修改配置。`auto` 模式不再因
 缺少该声明而从 Responses 改选 Chat；服务需要 Chat 时，请显式设置

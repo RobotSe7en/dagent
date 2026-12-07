@@ -5,9 +5,12 @@ that may require action when upgrading.
 
 ## Current Release Line
 
-The current package version is `0.11.6`.
+The current package version is `0.11.7`.
 
-## Unreleased
+## 0.11.7
+
+Upgrade from 0.11.6 with `pip install --upgrade 'dagent-ai==0.11.7'`.
+Public signatures, configuration shapes and persisted schemas are unchanged.
 
 Structured-output capability declarations no longer gate requests. No configuration
 change is needed. In `auto` mode, missing structured-output declarations no longer

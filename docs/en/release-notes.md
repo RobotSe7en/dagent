@@ -1,11 +1,28 @@
 # Release notes
 
-## Unreleased — structured-output requests without capability gating
+## 0.11.7 — structured-output requests without capability gating
+
+Install with `pip install --upgrade 'dagent-ai==0.11.7'`. Public signatures,
+configuration shapes and persisted schemas are unchanged.
 
 Send requested structured-output formats even when OpenAPI does not declare
 them. `structured_output` remains in capability reports, but no longer blocks
 generation or changes protocol selection. Other capability checks and existing
-planner result validation remain in place. See [migration notes](migration.md#unreleased).
+planner result validation remain in place.
+
+Behavior change: `auto` no longer switches from Responses to Chat because a
+structured-output declaration is missing. Set `protocol="chat_completions"` if
+your endpoint requires Chat. Server errors are returned without cross-protocol
+retries. See [migration notes](migration.md#0117) and the offline
+[reasoning mapping example](../../examples/reasoning_mapping.py).
+
+Verification: the full Python suite with dev/MCP passed with 2,896 tests and
+two opt-in live MiniMax tests skipped. All 133 focused protocol, reasoning,
+metadata, documentation and example checks passed. All 136 existing public
+exports remain available; package and lockfile versions match. Wheel/sdist
+builds, Twine metadata checks, the offline example from an isolated wheel
+installation, release-document links and `git diff --check` passed. No live
+model inference was run.
 
 ## 0.11.6 — runtime image preparation and estimated visual budgets
 

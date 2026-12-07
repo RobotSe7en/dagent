@@ -1,10 +1,23 @@
 # 版本说明
 
-## 未发布：移除 structured output 能力拦截
+## 0.11.7：移除 structured output 能力拦截
+
+使用 `pip install --upgrade 'dagent-ai==0.11.7'` 安装。公开签名、配置形状和
+持久化 schema 保持不变。
 
 即使 OpenAPI 未声明 structured output，也会发送请求指定的结构化输出格式。
 能力报告保留 `structured_output`，但它不再拦截生成请求或影响协议选择。
-其他能力检查和规划器原有的返回结果校验继续执行。参见[迁移说明](migration.md#unreleased)。
+其他能力检查和规划器原有的返回结果校验继续执行。
+
+行为变化：`auto` 不再因缺少 structured output 声明而从 Responses 切换到 Chat。
+端点需要 Chat 时，显式设置 `protocol="chat_completions"`。服务端错误直接返回，
+不换协议重试。参见[迁移说明](migration.md#0117)和离线
+[reasoning mapping 示例](../../examples/reasoning_mapping.py)。
+
+验证：完整 Python 套件（含 dev/MCP）2,896 项通过，两项需显式启用的真实 MiniMax
+测试跳过；协议、reasoning、元数据、文档和示例专项检查全部 133 项通过。全部 136 项
+既有公开导出保留，包版本与锁文件一致。wheel/源码包构建、Twine 元数据校验、隔离
+安装 wheel 后的离线示例、发布文档链接及 `git diff --check` 均通过。未进行真实模型推理。
 
 ## 0.11.6：运行侧图片派生与视觉预算估算
 
