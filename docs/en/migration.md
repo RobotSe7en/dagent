@@ -7,6 +7,14 @@ that may require action when upgrading.
 
 The current package version is `0.11.6`.
 
+## Unreleased
+
+Structured-output capability declarations no longer gate requests. No configuration
+change is needed. In `auto` mode, missing structured-output declarations no longer
+cause a switch from Responses to Chat; pin `protocol="chat_completions"` if your
+service requires Chat. Requested formats are still sent, and server errors are
+returned without cross-protocol retries. Other capability checks remain active.
+
 ## 0.11.6
 
 Pin the new immutable SDK artifact with `dagent-ai==0.11.6` once published;

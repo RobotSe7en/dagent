@@ -189,7 +189,7 @@ For a mapped protocol, the SDK trusts the explicit field/value configuration
 instead of requiring OpenAPI to advertise the built-in effort controls. It
 does not generate the usual effort field or `include_reasoning`; add any
 required switches explicitly through extra parameters. Endpoint, tools,
-streaming, structured-output, output-limit, and reasoning-replay checks still
+streaming, output-limit, and reasoning-replay checks still
 apply. Capability inspection continues to report the server's declarations.
 
 `auto` retains the existing protocol preference. An unconfigured protocol uses
@@ -228,6 +228,12 @@ The report uses `supported`, `unsupported`, and `unknown` for Chat, Responses,
 reasoning, effort, output limits, tools, streaming, structured output, and `/tokenize`.
 Discovery reads `/openapi.json` and `/version` once and caches the result.
 
+`structured_output` is informational and does not gate requests or protocol
+selection. A requested schema is sent as Chat `response_format` or Responses
+`text.format` even when OpenAPI does not declare that field. Server rejections
+are returned without switching protocols. Planner result validation still
+applies; ordinary tool loops do not validate a DAG schema.
+
 Chat reports `replay_reasoning` and `replay_reasoning_content` separately by
 inspecting the assistant message schema, including local references and schema
 compositions. An explicitly allowed field is `supported`, a clearly forbidden
@@ -256,7 +262,7 @@ Run `uv run python -m examples.reasoning_gateway` for an entirely offline
 and non-streaming requests without top-level `reasoning` or `include_reasoning`.
 
 Auto selection prefers Responses only when it supports every capability needed
-by the current request, including tools, streaming, structured output, and
+by the current request, including tools, streaming, output limits, and
 reasoning controls. Otherwise it selects Chat when Chat satisfies the request;
 if neither discovered protocol does, it fails before issuing a POST. If
 discovery is unavailable, it warns and selects Chat.

@@ -253,11 +253,17 @@ Construction performs no network I/O. On the first model call, exact token
 count, or explicit `await provider.inspect_capabilities()`, the provider reads
 vLLM's `/openapi.json` and `/version` and caches a typed capability report.
 `protocol="auto"` prefers Responses only when it supports the current request's
-tools, streaming, structured-output, and reasoning requirements. Otherwise it
+tools, streaming, output-limit, and reasoning requirements. Otherwise it
 selects Chat when Chat satisfies them. An inconclusive probe emits a warning
 and selects Chat. An explicit
 `protocol` never falls back, and a failed POST is never retried through the
 other protocol.
+
+Structured-output declarations are informational: they do not block requests or
+change protocol selection. Requested JSON schemas are still sent as Chat
+`response_format` or Responses `text.format`; server rejections are returned to
+the caller. Existing planner result validation continues to apply; an ordinary
+tool loop does not validate a DAG schema.
 
 Both protocols are stateless: dagent sends the complete selected context on
 every call. Responses always uses `store=False` and never uses

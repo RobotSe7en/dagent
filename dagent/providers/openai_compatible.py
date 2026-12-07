@@ -1649,8 +1649,8 @@ class OpenAICompatibleProvider:
             required.append("tools")
         if stream:
             required.append("streaming")
-        if request is not None and request.response_format is not None:
-            required.append("structured_output")
+        # Structured formats are sent even when OpenAPI omits their declaration.
+        # Keep discovery informational; the endpoint decides whether to accept them.
         reasoning_effort = (
             self._effective_reasoning_effort(request)
             if request is not None
