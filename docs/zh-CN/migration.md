@@ -12,7 +12,9 @@
 - 编写工具、creator 元技能和自动沉淀均显式开启，沉淀要求明确可写目标。默认技能工具
   仍为 `skill.list`、`skill.view`；后台状态与来源任务分开，复用已有持久化运行 schema。
 - 保留既有默认 roots 和未配置限额时的大文本读取行为；显式 `SkillStorageLimits`
-  按配置执行限额。
+  在安装写入前按配置执行限额。新增 ZIP 总量限制显式开启；点开头的技能继续可发现。
+- 沉淀结果的附件保留在 Runner 运行存储中，草稿清理不会删除附件。通过结果的
+  `workspace_path`、`runtime_directory` 解析引用；传递来源结果以导入文件时需保留 plan。
 
 启用前参见[使用指南](skill-distillation.md)和离线示例。
 

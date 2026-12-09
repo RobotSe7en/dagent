@@ -9,6 +9,12 @@ Explicit/batch distillation and optional completion-triggered background tasks
 share one executor, with separate IDs, conversations, usage, cancellation and
 results. Hosts can delegate triggers to an external queue.
 
+Fix pre-commit Markdown quota validation, preserve default ZIP package limits
+and dot-prefixed discovery, and retain custom skill stores through derivation.
+Source imports honor each run's frozen runtime directory. Distillation images
+and externalized outputs survive draft cleanup in the Runner's runtime storage;
+results include their resource location for host archival.
+
 Upgrade impact: expanded skill.list/ui_select schemas invalidate affected pending
 review checkpoints; finish them on the old SDK or restart them. Binary view
 consumers should use content_kind. Other existing roots, text reads and default

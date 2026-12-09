@@ -37,6 +37,9 @@ linked paths, symlinks, sizes, text, images and template archive limits.
 `SkillStorageLimits` configures storage quotas. A `SkillWriteValidator` receives
 a `SkillWriteContext` for every file, for both installs and directory saves;
 raise `SkillValidationError` to reject content before installation.
+Explicit limits also apply to normalized Markdown installs before any skill is
+committed. Existing ZIP installation limits remain the default; the additional
+aggregate quota requires an explicit `SkillStorageLimits`.
 
 `overwrite=True` replaces a managed skill. `skill_shadow_managed=True` also lets
 a managed update shadow the exact same qualified name in read-only roots.
@@ -88,6 +91,16 @@ task; the source task's completed conversation, publisher, result and usage
 remain unchanged. The same internal executor serves explicit and automatic
 calls. Source workspaces are read as they exist when the distiller uses them.
 The configured skills and existing SDK tool boundaries determine access.
+Source-file imports use each source run's frozen `plan.runtime_directory` to
+exclude its internal records. Keep that plan when transferring source results;
+results without a plan can still be distilled from their recorded evidence.
+
+Draft directories are temporary. Images and externalized tool outputs remain
+under the owning Runner's configured runtime storage after distillation and
+`close()`. Executed results include `workspace_path` and `runtime_directory` for
+resolving their references with `runner.resolve_runtime_path(...)`; the workspace
+path identifies the discarded draft's resource namespace. Hosts own archival
+and cleanup of these runtime resources.
 
 Default concurrency is one, with sixteen pending tasks. Excess work is skipped
 with a warning. `wait_for_distillations(timeout=...)` waits for a snapshot of
@@ -96,6 +109,8 @@ running. This is an in-process background facility. Await it before closing a
 short-lived Runner or exiting a script. `close()` cancels tracked work.
 `derive()` inherits configuration with independent task state;
 `derive(skill_distillation=None)` disables it.
+Custom skill stores, including `SkillStore` subclasses, retain their identity
+and overridden behavior through `derive()`.
 
 An explicit writable target is required: `save_root`, a mutable `store`, or an
 explicitly configured Runner managed store. Distillation does not implicitly

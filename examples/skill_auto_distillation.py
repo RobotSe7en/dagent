@@ -32,7 +32,7 @@ async def main():
             call("skill_save", {"source_dir": "draft"}, "save"),
             ChatResponse(content="Saved reporting."),
         ])
-        runner = dagent.Runner(workspace=workspace, provider=main_provider, skill_roots=[],
+        runner = dagent.Runner(workspace=workspace, runtime_directory="task-runtime", provider=main_provider, skill_roots=[],
             skill_distillation=dagent.SkillDistillationConfig(
                 provider=distiller, save_root=workspace / "learned-skills"))
         try:
@@ -45,6 +45,7 @@ async def main():
             print("Independent distillation:", learned[0].status, learned[0].distillation_run_id)
             print("Source usage:", result.usage)
             print("Distillation usage:", learned[0].usage)
+            print("Distillation runtime resources:", learned[0].runtime_directory)
             runner.add_skill_root(workspace / "learned-skills")
             reader = MockProvider([
                 call("skill_view", {"name": "reporting"}, "reuse"),

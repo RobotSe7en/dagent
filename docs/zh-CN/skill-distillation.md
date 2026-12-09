@@ -31,6 +31,8 @@ review 设置决定。源目录位于当前工作区内，并避开运行时存�
 符号链接、体积、文本、图片和模板压缩包。`SkillStorageLimits` 配置存储限额。
 `SkillWriteValidator` 在 install 和 save 时逐文件接收 `SkillWriteContext`；
 抛出 `SkillValidationError` 可在写入前拒绝内容。
+显式限额也会在 Markdown 安装写入前检查规范化后的字节大小。ZIP 安装保留既有默认
+限制，新增的总大小限额仅在显式配置 `SkillStorageLimits` 时生效。
 
 `overwrite=True` 替换已有托管技能。`skill_shadow_managed=True` 还允许托管版本
 覆盖只读 roots 中 qualified name 完全一致的技能；原文件保留，托管版本进入读取集合。
@@ -71,12 +73,20 @@ learned = await runner.wait_for_distillations()
 均归属沉淀任务；主任务已完成的会话、publisher、返回值和统计保持原样。
 显式调用和自动触发共用同一执行器。来源工作区按沉淀执行时的当前内容读取，
 访问范围由配置的技能库及 SDK 既有工具边界决定。
+来源文件导入按各原任务冻结的 `plan.runtime_directory` 排除内部运行记录。传递来源结果
+时应保留该 plan；没有 plan 的结果仍可依据已有记录沉淀。
+
+草稿目录为临时目录。图片和外置工具输出保留在所属 Runner 配置的运行存储中，沉淀结束和
+`close()` 均不会删除它们。执行过的沉淀结果提供 `workspace_path`、`runtime_directory`，
+供宿主通过 `runner.resolve_runtime_path(...)` 解析引用；工作区路径用于标识已清理草稿的
+资源命名空间。运行资源的归档和清理由宿主负责。
 
 默认并发数为一，最多等待十六项，超出时跳过并记录 warning。
 `wait_for_distillations(timeout=...)` 等待调用时已有任务并返回有界结果缓冲；
 超时后任务继续执行。这是进程内后台能力，短脚本退出或关闭 Runner 前应等待完成。
 `close()` 取消跟踪中的工作。`derive()` 继承配置，但后台任务状态独立；
 `derive(skill_distillation=None)` 显式关闭。
+自定义技能存储（包括 `SkillStore` 子类）在 `derive()` 后保留原实例及其自定义行为。
 
 必须提供明确写入目标：`save_root`、可变 `store`，或 Runner 显式配置的托管库。
 SDK 不会隐式向全局默认技能目录写入。`provider` 可选择单独模型，

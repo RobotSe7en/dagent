@@ -1,9 +1,13 @@
 """Independent distillation is separate from its source runs and persistence context."""
 
 import asyncio
+import hashlib
 from contextvars import ContextVar
+from pathlib import Path
 
 import pytest
+from PIL import Image
+from pydantic import BaseModel
 
 import dagent
 from dagent.capabilities.sandbox_context import current_run_execution, run_execution_context
@@ -233,3 +237,138 @@ async def test_runner_managed_target_honors_distillation_validator(tmp_path):
     assert len(seen) == 1 and seen[0].qualified_name == "reporting"
     assert runner.skill_store.exists("reporting")
     runner.close()
+
+
+@pytest.mark.asyncio
+async def test_distillation_preserves_inherited_custom_store_writes(tmp_path):
+    saved = []
+    class Store(dagent.SkillStore):
+        def save_directory(self, *args, **kwargs):
+            saved.append(args[0])
+            return super().save_directory(*args, **kwargs)
+    store = Store([], managed_root=tmp_path / "managed")
+    runner = dagent.Runner(workspace=tmp_path, provider=MockProvider(save_responses()), skill_store=store)
+    try:
+        result = await runner.distill_skills(source_result(), force=True)
+        assert result.status == "saved", result.error
+        assert len(saved) == 1 and store.exists("reporting")
+        with pytest.raises(ValueError, match="custom skill store"):
+            await runner.distill_skills(source_result(), force=True,
+                config=dagent.SkillDistillationConfig(limits=dagent.SkillStorageLimits()))
+    finally:
+        runner.close()
+
+
+@pytest.mark.asyncio
+async def test_source_import_uses_each_source_runs_runtime_directory(tmp_path):
+    sources = []
+    responses = []
+    for index, directory in enumerate(("private-runtime", "nested/runtime")):
+        workspace = tmp_path / f"source-{index}"
+        private = workspace / directory
+        private.mkdir(parents=True)
+        (private / "records.txt").write_text("Internal runtime records")
+        (workspace / "public.txt").write_text("Reusable source material")
+        source_runner = dagent.Runner(workspace=workspace, runtime_directory=directory,
+            provider=MockProvider([ChatResponse(content="Done")]), skill_roots=[])
+        try:
+            source = await source_runner.run(dagent.ToolAgent(profile="conversation"), input="Work", workspace_path=workspace)
+        finally:
+            source_runner.close()
+        sources.append(source)
+        responses.extend([
+            tool_response("tool_import_source_file", {"source_run_id": source.run_id,
+                "source_path": f"{directory}/records.txt", "dest_path": f"draft/private-{index}.txt"}, f"private-{index}"),
+            tool_response("tool_import_source_file", {"source_run_id": source.run_id,
+                "source_path": "public.txt", "dest_path": f"draft/public-{index}.txt"}, f"public-{index}"),
+        ])
+    responses.append(ChatResponse(content="No new skill"))
+    runner = dagent.Runner(workspace=tmp_path / "receiver", runtime_directory=".runtime",
+        provider=MockProvider(responses), skill_roots=[])
+    try:
+        learned = await runner.distill_skills(sources, force=True, save_root=tmp_path / "saved")
+        assert learned.status == "no_action", learned.error
+        results = {item.call_id: item for item in learned.conversation.items if isinstance(item, dagent.ToolResultMessage)}
+        for index in range(2):
+            assert results[f"private-{index}"].status == "failed"
+            assert "Runtime files cannot be imported" in results[f"private-{index}"].content.text
+            assert results[f"public-{index}"].status == "completed", results[f"public-{index}"].content
+    finally:
+        runner.close()
+
+
+@pytest.mark.asyncio
+async def test_source_import_requires_the_sources_frozen_runtime_plan(tmp_path):
+    (tmp_path / "private.txt").write_text("Unknown runtime configuration")
+    source = source_result()
+    source.state.workspace_path = str(tmp_path)
+    runner = dagent.Runner(workspace=tmp_path, skill_roots=[], provider=MockProvider([
+        tool_response("tool_import_source_file", {"source_run_id": source.run_id,
+            "source_path": "private.txt", "dest_path": "draft/private.txt"}),
+        ChatResponse(content="No source files imported"),
+    ]))
+    try:
+        learned = await runner.distill_skills(source, force=True, save_root=tmp_path / "saved")
+        result = next(item for item in learned.conversation.items if isinstance(item, dagent.ToolResultMessage))
+        assert result.status == "failed"
+        assert "frozen runtime plan" in result.content.text
+    finally:
+        runner.close()
+
+
+def content_references(value):
+    if isinstance(value, dagent.ContentReference):
+        yield value
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            yield from content_references(getattr(value, name))
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from content_references(child)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from content_references(child)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external_runtime", [False, True])
+async def test_distillation_resources_survive_draft_cleanup_and_runner_close(tmp_path, external_runtime):
+    skill = tmp_path / "skills/report"
+    (skill / "assets").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: report\ndescription: Reporting\n---\n" + "Verified step.\n" * 23000)
+    Image.new("RGB", (3, 2), "blue").save(skill / "assets/cover.png")
+    workspace = tmp_path / "workspace"
+    runtime = tmp_path / "private-runtime" if external_runtime else "custom-runtime"
+    runtime_root = Path(runtime) if external_runtime else workspace / runtime
+    checked = []
+
+    async def on_finished(result):
+        references = {reference.path: reference for reference in content_references(result)}
+        assert any(reference.media_type.startswith("image/") for reference in references.values())
+        assert any(reference.byte_length > 256 * 1024 for reference in references.values())
+        assert not Path(result.workspace_path).exists()
+        for reference in references.values():
+            path = runner.resolve_runtime_path(reference.path, workspace_path=result.workspace_path,
+                runtime_directory=result.runtime_directory)
+            assert path.is_relative_to(runtime_root)
+            data = path.read_bytes()
+            assert len(data) == reference.byte_length
+            if reference.sha256 is not None:
+                assert hashlib.sha256(data).hexdigest() == reference.sha256
+        checked.append(result.distillation_run_id)
+
+    runner = dagent.Runner(workspace=workspace, runtime_directory=runtime,
+        skill_roots=[tmp_path / "skills"], provider=MockProvider([
+            tool_response("skill_view", {"name": "report", "file_path": "assets/cover.png"}, "image"),
+            tool_response("skill_view", {"name": "report"}, "large-text"),
+            ChatResponse(content="No useful increment"),
+        ]))
+    try:
+        result = await runner.distill_skills(source_result(), force=True, config=dagent.SkillDistillationConfig(
+            save_root=tmp_path / "saved", on_finished=on_finished))
+        assert result.status == "no_action", result.error
+        assert checked == [result.distillation_run_id]
+    finally:
+        runner.close()
+    restored = dagent.SkillDistillationResult.model_validate_json(result.model_dump_json())
+    await on_finished(restored)

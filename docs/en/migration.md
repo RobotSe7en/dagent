@@ -17,7 +17,11 @@ that may require action when upgrading.
   `skill.list` and `skill.view`; new background state is separate from source
   runs and uses the existing persisted run schemas.
 - Existing default roots and unconfigured large-text reading are preserved.
-  Explicit `SkillStorageLimits` applies configured quotas.
+  Explicit `SkillStorageLimits` applies configured quotas before installation;
+  the new aggregate ZIP quota is opt-in. Dot-prefixed skills remain discoverable.
+- Distillation result resources survive draft cleanup under the Runner's runtime
+  storage. Use the result's `workspace_path` and `runtime_directory` to resolve
+  references. Preserve source run plans when transferring results for file imports.
 
 See [the guide](skill-distillation.md) and the offline examples before enabling.
 

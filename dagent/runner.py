@@ -488,9 +488,9 @@ class Runner:
         selected_store = self._skill_store if skill_store is _INHERIT_SKILLS else skill_store
         if local_override and skill_store is _INHERIT_SKILLS:
             selected_store = None
-        if selected_store is None or isinstance(selected_store, SkillStore):
-            local = selected_store if isinstance(selected_store, SkillStore) else (
-                self._skill_store if isinstance(self._skill_store, SkillStore) else None)
+        if selected_store is None or type(selected_store) is SkillStore:
+            local = selected_store if type(selected_store) is SkillStore else (
+                self._skill_store if type(self._skill_store) is SkillStore else None)
             skill_options = dict(
                 skill_roots=list(local.roots) if local else None,
                 managed_skill_root=local.managed_root if local else None,

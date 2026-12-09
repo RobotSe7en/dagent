@@ -3,7 +3,7 @@
 import hashlib
 import io
 from concurrent.futures import ThreadPoolExecutor
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from PIL import Image
@@ -198,6 +198,51 @@ def test_large_utf8_text_and_multibyte_probe(tmp_path):
         store.view("report", "references/large.md")
 
 
+@pytest.mark.parametrize("quota", ["max_text_file_bytes", "max_skill_total_bytes"])
+def test_markdown_install_validates_normalized_bytes_before_writing(tmp_path, quota):
+    store = dagent.SkillStore([], managed_root=tmp_path / "managed",
+        limits=dagent.SkillStorageLimits(**{quota: 100}))
+    with pytest.raises(dagent.SkillValidationError, match="storage limits"):
+        store.install("中" * 30, name="report")
+    assert not (store.managed_root / "report").exists()
+    assert not store.exists("report")
+    assert store.install("Short", name="report").content == "Short"
+
+
+def test_zip_aggregate_quota_requires_explicit_limits(tmp_path):
+    output = io.BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("SKILL.md", "---\nname: large\n---\nBody.")
+        for index in range(51):
+            archive.writestr(f"references/{index}.txt", b"a" * (1024 * 1024))
+    package = output.getvalue()
+    store = dagent.SkillStore([], managed_root=tmp_path / "default")
+    assert store.install(package, filename="large.zip").name == "large"
+    limited = dagent.SkillStore([], managed_root=tmp_path / "limited", limits=dagent.SkillStorageLimits())
+    with pytest.raises(dagent.SkillValidationError, match="total byte limit"):
+        limited.install(package, filename="large.zip")
+    assert not (limited.managed_root / "large").exists()
+
+
+@pytest.mark.parametrize("name,category", [(".hidden", None), ("report", ".category"),
+    (".hidden", ".category"), (".skill-save-hidden", ".skill-save-category")])
+def test_dot_prefixed_installed_skills_remain_discoverable(tmp_path, name, category):
+    store = dagent.SkillStore([], managed_root=tmp_path / "managed")
+    qualified = f"{category}/{name}" if category else name
+    store.install("Body", name=name, category=category)
+    assert store.exists(qualified)
+    assert store.view(qualified).content == "Body"
+    store.delete(qualified)
+    assert not store.exists(qualified)
+
+
+def test_skill_discovery_ignores_internal_staging_directories(tmp_path):
+    prepare(tmp_path / ".skill-save-pending/skill", name="staged")
+    (tmp_path / ".skill-save-pending/.dagent-staging").touch()
+    prepare(tmp_path / ".visible/report")
+    assert [entry.qualified_name for entry in dagent.SkillStore([tmp_path]).list()] == [".visible/report"]
+
+
 @pytest.mark.asyncio
 async def test_skill_image_survives_review_resume_after_source_change(tmp_path):
     source = prepare(tmp_path / "skills/report")
@@ -246,6 +291,25 @@ def test_custom_store_identity_fallback_and_derive(tmp_path):
     assert derived._resolve_skill_ids(("skill-creator",)) == ("authoring/skill-creator",)
     derived.close()
     runner.close()
+
+
+@pytest.mark.parametrize("explicit_store", [False, True])
+def test_derive_preserves_skill_store_subclass(tmp_path, explicit_store):
+    prepare(tmp_path / "skills/first", name="first")
+    prepare(tmp_path / "skills/second", name="second")
+    class Store(dagent.SkillStore):
+        def search(self, **arguments):
+            return list(reversed(self.list()))
+    custom = Store([tmp_path / "skills"])
+    runner = dagent.Runner(workspace=tmp_path, provider=MockProvider([]),
+        **({"skill_roots": []} if explicit_store else {"skill_store": custom}))
+    derived = runner.derive(**({"skill_store": custom} if explicit_store else {}))
+    try:
+        assert derived.skill_store is custom
+        assert [entry.name for entry in derived.skill_store.search()] == ["second", "first"]
+    finally:
+        derived.close()
+        runner.close()
 
 
 @pytest.mark.asyncio

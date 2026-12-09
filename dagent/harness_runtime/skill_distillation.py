@@ -69,6 +69,8 @@ class SkillDistillationResult(BaseModel):
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
     conversation: ConversationState | None = None
     trace: RunTrace | None = None
+    workspace_path: str | None = None
+    runtime_directory: str | None = None
     output_text: str = ""
     error: str | None = None
 
@@ -225,13 +227,15 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
     records: list[DistilledSkillRecord] = []
     result = None
     child = None
+    workspace_path = None
+    runtime_directory = None
     try:
         target = config.store
         if target is None:
             if config.save_root is not None:
                 target = SkillStore([config.save_root], managed_root=config.save_root, limits=config.limits,
                     write_validator=config.write_validator)
-            elif isinstance(owner._skill_store, SkillStore) and (config.limits is not None or config.write_validator is not None):
+            elif type(owner._skill_store) is SkillStore and (config.limits is not None or config.write_validator is not None):
                 local = owner._skill_store
                 target = SkillStore(list(local.roots), managed_root=local.managed_root,
                     limits=config.limits or local.limits,
@@ -258,7 +262,10 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
         binding = CapabilityBinding(base_save.definition, save, supports_context=True)
         with tempfile.TemporaryDirectory(prefix="dagent-distill-") as temp:
             draft = Path(temp)
-            sources = {run.run_id: Path(run.state.workspace_path).resolve() for run in trigger.runs
+            workspace_path = str(draft)
+            owner_paths = RuntimePaths.current(owner.workspace, owner.runtime_directory)
+            runtime_directory = str(owner_paths.root / "distillations" / run_id)
+            sources = {run.run_id: run for run in trigger.runs
                        if run.state.workspace_path is not None}
             limits = config.limits or SkillStorageLimits()
             def draft_path(value: str) -> Path:
@@ -292,13 +299,16 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
             @tool
             def import_source_file(source_run_id: str, source_path: str, dest_path: str) -> str:
                 """Copy a source workspace file into the distillation draft workspace."""
-                source_root = sources.get(source_run_id)
-                if source_root is None:
+                source_run = sources.get(source_run_id)
+                if source_run is None:
                     raise SkillStoreError("Source run has no workspace.")
+                if source_run.plan is None:
+                    raise SkillStoreError("Source file imports require the source run's frozen runtime plan.")
+                source_root = Path(source_run.state.workspace_path).resolve()
                 source = source_root / source_path
                 if source.is_symlink() or not _is_relative_to(source, source_root):
                     raise SkillStoreError("Source must be a regular workspace file.")
-                source_paths = RuntimePaths.current(source_root, owner.runtime_directory)
+                source_paths = RuntimePaths.current(source_root, source_run.plan.runtime_directory)
                 if any(_is_relative_to(source, path) for path in (source_paths.logical_root, source_paths.root)):
                     raise SkillStoreError("Runtime files cannot be imported as skill assets.")
                 data = _read_limited(source, limits.max_binary_file_bytes)
@@ -309,7 +319,8 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
             tools = [binding, stage_existing_skill]
             if config.allow_source_workspace_read and sources:
                 tools.append(import_source_file)
-            child = Runner(workspace=draft, provider=config.provider or owner.runtime.provider,
+            child = Runner(workspace=draft, runtime_directory=runtime_directory,
+                           provider=config.provider or owner.runtime.provider,
                            skill_store=read_store, capabilities=tools, profile_root=owner.profile_root,
                            image_input_policy=owner.image_input_policy)
             allowed = {"tool.read_file", "tool.write_file", "tool.edit_file", "tool.list_files", "tool.grep", "tool.read_image",
@@ -319,7 +330,8 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
             capabilities = [definition.id for definition in child.capabilities if definition.id in allowed]
             briefing = _briefing(trigger, config.max_evidence_chars)
             if config.allow_source_workspace_read:
-                briefing += "\n\nSource workspaces: " + json.dumps({key: str(value) for key, value in sources.items()})
+                briefing += "\n\nSource workspaces: " + json.dumps({
+                    key: str(Path(value.state.workspace_path).resolve()) for key, value in sources.items()})
             with run_cancellation_context(cancel):
                 result = await asyncio.wait_for(child.run(ToolAgent(profile=config.profile, max_steps=config.max_steps,
                     capabilities=capabilities, review="fast"), input=briefing, run_id=run_id, workspace_path=draft),
@@ -328,15 +340,18 @@ async def execute_distillation(owner: Runner, trigger: SkillDistillationTrigger,
         return SkillDistillationResult(distillation_run_id=run_id, source_run_ids=tuple(run.run_id for run in trigger.runs),
             status=status, assessment=trigger.assessment, records=tuple(records), usage=result.usage,
             conversation=result.conversation, trace=result.trace, output_text=result.output_text,
+            workspace_path=workspace_path, runtime_directory=runtime_directory,
             error=str(result.error) if result.error else None)
     except asyncio.CancelledError:
         cancel.set()
         return SkillDistillationResult(distillation_run_id=run_id, source_run_ids=tuple(run.run_id for run in trigger.runs),
-            status="cancelled", assessment=trigger.assessment, records=tuple(records))
+            status="cancelled", assessment=trigger.assessment, records=tuple(records),
+            workspace_path=workspace_path, runtime_directory=runtime_directory)
     except Exception as exc:
         cancel.set()
         return SkillDistillationResult(distillation_run_id=run_id, source_run_ids=tuple(run.run_id for run in trigger.runs),
-            status="failed", assessment=trigger.assessment, records=tuple(records), error=f"{type(exc).__name__}: {exc}")
+            status="failed", assessment=trigger.assessment, records=tuple(records), error=f"{type(exc).__name__}: {exc}",
+            workspace_path=workspace_path, runtime_directory=runtime_directory)
     finally:
         if child is not None:
             child.close()
@@ -360,7 +375,7 @@ class _SkillDistillationController:
         if config.dispatch is None and config.store is None and config.save_root is None and not self.owner._explicit_skill_target:
             raise ValueError("Skill distillation requires an explicit store, save_root or managed_skill_root.")
         if (config.dispatch is None and config.store is None and config.save_root is None
-                and not isinstance(self.owner._skill_store, SkillStore)
+                and type(self.owner._skill_store) is not SkillStore
                 and (config.limits is not None or config.write_validator is not None)):
             raise ValueError("Configure limits and write_validator on the custom skill store.")
 

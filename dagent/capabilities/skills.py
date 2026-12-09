@@ -419,8 +419,13 @@ class SkillStore:
         elif "category" in normalized_metadata:
             normalized_metadata.pop("category", None)
 
+        data = _format_skill_markdown(normalized_metadata, body).encode("utf-8")
+        if self._explicit_limits and (
+            len(data) > self.limits.max_text_file_bytes or len(data) > self.limits.max_skill_total_bytes
+        ):
+            raise SkillValidationError("Normalized skill exceeds storage limits.")
         return self._commit_files(
-            {"SKILL.md": _format_skill_markdown(normalized_metadata, body).encode("utf-8")},
+            {"SKILL.md": data},
             resolved_name, resolved_category, normalized_metadata, operation="install",
         )
 
@@ -434,7 +439,7 @@ class SkillStore:
                 metadata, _ = read_skill_markdown_text(files["SKILL.md"].decode("utf-8"))
                 name = _clean_name(metadata.get("name") or Path(filename).stem, field="Skill name")
                 category = _clean_optional_name(metadata.get("category"), field="Skill category")
-                if sum(map(len, files.values())) > self.limits.max_skill_total_bytes:
+                if self._explicit_limits and sum(map(len, files.values())) > self.limits.max_skill_total_bytes:
                     raise SkillValidationError("Skill exceeds total byte limit.")
                 return self._commit_files(files, name, category, metadata, operation="install")
         except UnicodeDecodeError as exc:
@@ -471,6 +476,7 @@ class SkillStore:
         with _skill_lock(self.managed_root, qualified):
             self._check_write_available(destination, qualified, overwrite)
             with tempfile.TemporaryDirectory(prefix=".skill-save-", dir=self.managed_root) as temp:
+                (Path(temp) / ".dagent-staging").touch()
                 staged, backup = Path(temp) / "skill", Path(temp) / "backup"
                 staged.mkdir()
                 for file_path, data in files.items():
@@ -746,7 +752,9 @@ def _skill_files(root: Path) -> list[Path]:
     if (root / "SKILL.md").is_file():
         return [root / "SKILL.md"]
     return sorted(path for path in root.rglob("SKILL.md")
-                  if path.is_file() and not any(part.startswith(".") for part in path.relative_to(root).parts[:-1]))
+                  if path.is_file() and not any(parent.name.startswith(".skill-save-")
+                      and (root / parent / ".dagent-staging").is_file()
+                      for parent in path.relative_to(root).parents))
 
 
 def _category_for(root: Path, skill_file: Path) -> str | None:
