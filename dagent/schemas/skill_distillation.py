@@ -25,16 +25,12 @@ class SkillDistillationPolicy(_DistillationModel):
     on_validation_retry: bool = True
     on_multi_run_batch: bool = True
     min_batch_runs: int = Field(default=2, ge=2, strict=True)
-    min_capability_calls: int | None = Field(default=6, ge=1, strict=True)
-    min_model_turns: int = Field(default=4, ge=1, strict=True)
-    min_distinct_capabilities: int = Field(default=2, ge=1, strict=True)
-    require_file_mutation_for_exploration: bool = False
     on_file_mutation: bool = False
 
 
 SignalKind = Literal[
     "explicit_feedback", "explicit_evidence", "user_steer", "reviewer_feedback",
-    "tool_recovery", "validation_retry", "multi_step_exploration", "file_mutation", "multi_run_batch",
+    "tool_recovery", "validation_retry", "file_mutation", "multi_run_batch",
 ]
 
 

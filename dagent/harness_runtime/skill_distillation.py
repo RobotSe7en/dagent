@@ -32,7 +32,7 @@ from dagent.capabilities.tools.runtime_paths import RuntimePaths
 from dagent.profiles import AgentProfile
 from dagent.providers import ChatProvider
 from dagent.result import RunResult
-from dagent.schemas import AssistantMessage, ToolResultMessage, UserMessage, ExecutionUsage, ConversationState, RunTrace
+from dagent.schemas import ToolResultMessage, UserMessage, ExecutionUsage, ConversationState, RunTrace
 from dagent.schemas.conversation import stored_content_text
 from dagent.schemas.skill_distillation import (
     SkillDistillationPolicy, SkillDistillationSignal, SkillDistillationAssessment,
@@ -164,21 +164,12 @@ def evaluate_distillation_signals(runs: RunResult | Sequence[RunResult], *,
             add("tool_recovery")
         if policy.on_validation_retry and any(isinstance(item, UserMessage) and item.scope == "validator" and item.visibility == "internal" for item in items):
             add("validation_retry")
-        calls = [call for item in items if isinstance(item, AssistantMessage) for call in item.tool_calls]
-        names = {item.capability_id or item.name for item in items if isinstance(item, ToolResultMessage)}
-        names.update(node.capability_execution.invocation.capability_id for node in nodes if node.capability_execution is not None)
         mutated = any(isinstance(item, ToolResultMessage) and item.status == "completed" and
                       (item.capability_id or item.name) in {"tool.write_file", "tool.edit_file", "tool_write_file", "tool_edit_file"}
                       for item in items) or any(node.status == "completed" and node.capability_execution is not None and
                       node.capability_execution.invocation.capability_id in {"tool.write_file", "tool.edit_file"} for node in nodes)
         if policy.on_file_mutation and mutated:
             add("file_mutation")
-        turns = sum(isinstance(item, AssistantMessage) for item in items)
-        if (policy.min_capability_calls is not None and max(run.usage.capability_calls, len(calls)) >= policy.min_capability_calls
-                and max(run.usage.model_turns, turns) >= policy.min_model_turns
-                and len(names) >= policy.min_distinct_capabilities
-                and (mutated or not policy.require_file_mutation_for_exploration)):
-            add("multi_step_exploration")
     if eligible:
         if policy.on_explicit_feedback and feedback and feedback.strip():
             signals.append(SkillDistillationSignal(kind="explicit_feedback", run_ids=tuple(eligible), detail=feedback))

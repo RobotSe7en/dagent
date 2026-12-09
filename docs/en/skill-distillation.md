@@ -73,8 +73,8 @@ bounded recent-run index.
 
 Candidate selection uses ordinary code and makes no model calls. Defaults look
 for user steering, reviewer feedback, tool failure followed by task completion,
-validation retries, or exploration with at least six capability calls, four
-model turns and two distinct capabilities. Writing a file alone does not
+and validation retries. Model and tool call counts do not trigger distillation.
+Writing a file alone does not
 trigger distillation. `SkillDistillationPolicy` controls these signals;
 `signal_filter` can decline an assessed candidate. The distiller then checks
 reusable value, evidence and novelty, searches skills, and either updates a
