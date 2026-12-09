@@ -214,3 +214,11 @@ It controls only in-process retention and is absent from plans and fingerprints.
 The default is `None`; `derive` distinguishes omission (inherit) from explicit
 `None` (unlimited). See [Runner configuration](runner-and-configuration.md) for
 query, review, cache ownership and memory semantics.
+
+## Skill authoring and distillation exports
+
+`SkillStoreProtocol`, `MutableSkillStoreProtocol`, `SkillStorageLimits`, `SkillBinaryAsset`, `SkillWriteContext`, `SkillWriteValidator`, `SkillValidationError`, `skill_authoring_tools`, `builtin_skill_dir`, `load_builtin_skill`, `PromptSkill`.
+
+`Runner.distill_skills`, `Runner.wait_for_distillations`, `SkillDistillationConfig`, `SkillDistillationPolicy`, `SkillDistillationSignal`, `SkillDistillationAssessment`, `SkillDistillationTrigger`, `DistilledSkillRecord`, `SkillDistillationResult`, `evaluate_distillation_signals`.
+
+[Guide](skill-distillation.md). New Runner configuration is optional and inherited by `derive`; custom stores are passed through unchanged.

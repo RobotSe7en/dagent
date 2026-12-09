@@ -19,6 +19,19 @@ from dagent.capabilities.skills import (
 )
 from dagent.capabilities.toolsets import CapabilityToolAdapter, CapabilityToolset
 
+from dagent.capabilities.skills import (
+    SkillStoreProtocol,
+    MutableSkillStoreProtocol,
+    SkillStorageLimits,
+    SkillBinaryAsset,
+    SkillWriteContext,
+    SkillWriteValidator,
+    SkillValidationError,
+    skill_authoring_tools,
+    builtin_skill_dir,
+    load_builtin_skill,
+)
+
 __all__ = [
     "AgentCapabilityProvider",
     "AgentNodeSessionStore",
@@ -39,4 +52,14 @@ __all__ = [
     "default_managed_skill_root",
     "default_skill_roots",
     "tool",
+    "SkillStoreProtocol",
+    "MutableSkillStoreProtocol",
+    "SkillStorageLimits",
+    "SkillBinaryAsset",
+    "SkillWriteContext",
+    "SkillWriteValidator",
+    "SkillValidationError",
+    "skill_authoring_tools",
+    "builtin_skill_dir",
+    "load_builtin_skill",
 ]

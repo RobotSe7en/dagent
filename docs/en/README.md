@@ -39,6 +39,7 @@ Simplified Chinese documentation is available at
   artifacts, explicit edges, control flow, subgraphs, and loops.
 - [DAG Design](dag-design.md): create, revise, inspect, or explain typed DAG
   candidates without executing capabilities or creating runs.
+- [Skill Authoring and Background Distillation](skill-distillation.md): opt-in saves, independent background tasks and host queue delegation.
 - [Skills](skills.md): skill roots, managed installs, `SkillStore`, linked
   files, and agent-level skill visibility.
 - [Results, Streaming, and Review](results-streaming-review.md): `RunResult`,

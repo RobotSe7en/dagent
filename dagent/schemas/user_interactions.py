@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_serializer, model_validator
 
 
 class _InteractionModel(BaseModel):
@@ -17,6 +17,15 @@ class UserInteractionOption(_InteractionModel):
         description="Stable option identifier returned when selected.",
     )
     label: StrictStr = Field(description="Human-readable option label shown to the user.")
+    description: StrictStr | None = Field(
+        default=None, description="Optional secondary summary shown under the option label.")
+
+    @model_serializer(mode="wrap")
+    def serialize_description(self, serializer):
+        payload = serializer(self)
+        if self.description is None:
+            payload.pop("description", None)
+        return payload
 
 
 class ConfirmParameters(_InteractionModel):

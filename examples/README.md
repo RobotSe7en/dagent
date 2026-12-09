@@ -24,6 +24,8 @@ These examples use deterministic model replies to demonstrate SDK wiring.
 
 | Example | Demonstrates | Related docs |
 | --- | --- | --- |
+| `skill_templates_and_save.py` | Select a native template, view its image, and save an incremental skill update offline. | [Skill Authoring](../docs/en/skill-distillation.md), [技能编写](../docs/zh-CN/skill-distillation.md) |
+| `skill_auto_distillation.py` | Finish a task, independently distill a skill, and reuse it in a new run. | [Background Distillation](../docs/en/skill-distillation.md), [后台沉淀](../docs/zh-CN/skill-distillation.md) |
 | `parallel_tools.py` | Rolling parallel tools, progress callbacks, an exclusive barrier and model-order results without credentials. | [Parallel Tools](../docs/en/parallel-tools.md) |
 | `user_interactions.py` | Four interaction tools, custom context waits, abandonment, and result persistence ACK using an offline host queue. | [User Interactions](../docs/en/user-interactions.md) |
 | `editable_uploads.py` | Upload, edit, and read current file contents across runs using the same workspace. | [Runner and Configuration](../docs/en/runner-and-configuration.md#editing-uploaded-files) |

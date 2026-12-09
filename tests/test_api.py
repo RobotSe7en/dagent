@@ -5117,3 +5117,32 @@ def test_api_in_memory_batch_review_rejects_incomplete_decision_then_resumes(tmp
     assert [(event["type"], event["data"]["invocation_id"]) for event in events if event["type"] in {"capability.call.completed", "capability.call.failed"}] == [
         ("capability.call.completed", "0"), ("capability.call.failed", "1"),
     ]
+
+
+def test_skill_binary_and_raw_assets_use_safe_content_delivery(monkeypatch, tmp_path):
+    from tests.test_skill_save import png, office, prepare
+    root = prepare(tmp_path / "skills" / "report")
+    (root / "templates").mkdir()
+    (root / "assets").mkdir()
+    (root / "templates/master.docx").write_bytes(office())
+    (root / "assets/cover.png").write_bytes(png())
+    (root / "assets/preview.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    monkeypatch.setattr(state, "get_skill_roots", lambda: [tmp_path / "skills"])
+    client = TestClient(app)
+    assert client.get("/skills/report", params={"file_path": "templates/master.docx"}).json()["content_kind"] == "binary"
+    image = client.get("/skills-raw/report", params={"file_path": "assets/cover.png"})
+    assert image.status_code == 200 and image.content == png()
+    assert image.headers["x-content-type-options"] == "nosniff"
+    assert image.headers["content-disposition"].startswith("inline;")
+    for file_path in ("templates/master.docx", "assets/preview.svg"):
+        response = client.get("/skills-raw/report", params={"file_path": file_path})
+        assert response.headers["content-disposition"].startswith("attachment;")
+    assert client.get("/skills-raw/report").status_code == 422
+    assert client.get("/skills-raw/report", params={"file_path": ""}).status_code == 422
+    assert client.get("/skills-raw/report", params={"file_path": "../secret"}).status_code == 400
+
+
+def test_distiller_profile_is_not_a_normal_api_agent():
+    assert "agent.skill_distiller" not in {entry.id for entry in app_module._profile_agent_capabilities()}
+    with pytest.raises(ValueError, match="skill distillation"):
+        app_module._resolve_agent_profile("skill_distiller")

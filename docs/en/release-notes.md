@@ -1,5 +1,24 @@
 # Release notes
 
+## Unreleased — skill authoring and independent distillation
+
+Adds opt-in skill directory saves, custom stores, search filters, binary office
+assets, visual skill previews and option descriptions. A bundled creator skill
+and distiller profile support knowledge, workflows and reusable templates.
+Explicit/batch distillation and optional completion-triggered background tasks
+share one executor, with separate IDs, conversations, usage, cancellation and
+results. Hosts can delegate triggers to an external queue.
+
+Upgrade impact: expanded skill.list/ui_select schemas invalidate affected pending
+review checkpoints; finish them on the old SDK or restart them. Binary view
+consumers should use content_kind. Other existing roots, text reads and default
+authoring/distillation behavior are preserved. Background work is in-process;
+short-lived scripts must await it. See [migration notes](migration.md).
+
+Verification: targeted authoring, image, checkpoint, background/context separation
+and local API regressions, full Python tests, and two offline examples.
+
+
 ## 0.11.7 — structured-output requests without capability gating
 
 Install with `pip install --upgrade 'dagent-ai==0.11.7'`. Public signatures,
