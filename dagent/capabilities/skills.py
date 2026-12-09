@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import codecs
+import hashlib
 import io
+import mimetypes
+import os
+import stat
+import threading
 import json
 import shutil
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 from zipfile import BadZipFile, ZipFile
 
 import yaml
 
 from dagent.capabilities.catalog import CapabilityCatalog
+from dagent.capabilities.decorator import CapabilityBinding
+from dagent.capabilities.images import ImageInputError, current_image_policy, inspect_image
+from dagent.capabilities.tools.boundary import enforce_path_allowed
+from dagent.capabilities.tools.runtime_paths import RuntimePaths
+from dagent.capabilities.workspace import _WORKSPACE_ROOT
+from dagent.schemas.images import ImageData
+from dagent.schemas.common import RiskLevel
 from dagent.schemas import CapabilityDefinition, CapabilityInvocation, CapabilityPolicy, CapabilityResult
 
 
@@ -41,6 +56,45 @@ class SkillAmbiguousError(SkillStoreError):
 
 class SkillPermissionError(SkillStoreError):
     """Raised when a skill store operation targets a non-managed skill."""
+
+
+class SkillValidationError(SkillStoreError):
+    """A skill failed content validation or a caller's write validator."""
+
+
+SkillContentKind = Literal["text", "image", "binary"]
+
+
+@dataclass(frozen=True)
+class SkillStorageLimits:
+    max_package_bytes: int = MAX_SKILL_PACKAGE_BYTES
+    max_package_files: int = MAX_SKILL_PACKAGE_FILES
+    max_text_file_bytes: int = MAX_SKILL_PACKAGE_FILE_BYTES
+    max_binary_file_bytes: int = 25 * 1024 * 1024
+    max_skill_total_bytes: int = 50 * 1024 * 1024
+    max_directory_depth: int = MAX_SKILL_PACKAGE_DIRECTORY_DEPTH
+    max_nested_archive_entries: int = 4096
+    max_nested_archive_uncompressed_bytes: int = 256 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{field.name} must be a positive integer.")
+
+
+@dataclass(frozen=True)
+class SkillWriteContext:
+    operation: Literal["install", "save_directory"]
+    qualified_name: str
+    file_path: str | None
+    metadata: dict[str, Any]
+    text_content: str | None = None
+    binary_content: bytes | None = None
+    media_type: str | None = None
+
+
+SkillWriteValidator = Callable[[SkillWriteContext], None]
 
 
 @dataclass(frozen=True)
@@ -75,6 +129,11 @@ class SkillView:
     metadata: dict[str, Any]
     linked_files: dict[str, list[str]]
     file_path: str | None = None
+    content_kind: SkillContentKind = "text"
+    media_type: str | None = None
+    byte_length: int | None = None
+    sha256: str | None = None
+    image_size: tuple[int, int] | None = None
 
     @property
     def name(self) -> str:
@@ -104,9 +163,42 @@ class SkillView:
             "content": self.content,
             "linked_files": self.linked_files,
         }
+        payload["content_kind"] = self.content_kind
+        for key in ("media_type", "byte_length", "sha256"):
+            if (value := getattr(self, key)) is not None:
+                payload[key] = value
+        if self.image_size is not None:
+            payload["width"], payload["height"] = self.image_size
         if self.file_path is not None:
             payload["file_path"] = self.file_path
         return payload
+
+
+@dataclass(frozen=True)
+class SkillBinaryAsset:
+    skill: SkillEntry
+    file_path: str
+    media_type: str
+    data: bytes
+    sha256: str
+
+
+@runtime_checkable
+class SkillStoreProtocol(Protocol):
+    def list(self) -> list[SkillEntry]: ...
+    def view(self, name: str, file_path: str | None = None) -> SkillView: ...
+    def read_bytes(self, name: str, file_path: str, *, max_bytes: int | None = None) -> SkillBinaryAsset: ...
+    def exists(self, qualified_name: str) -> bool: ...
+
+
+@runtime_checkable
+class MutableSkillStoreProtocol(SkillStoreProtocol, Protocol):
+    def install(self, content: bytes | str, *, filename: str | None = None,
+                name: str | None = None, description: str | None = None,
+                category: str | None = None) -> SkillView: ...
+    def delete(self, name: str) -> None: ...
+    def save_directory(self, source_dir: str | Path, *, name: str | None = None,
+                       category: str | None = None, overwrite: bool = False) -> SkillView: ...
 
 
 class SkillStore:
@@ -117,33 +209,138 @@ class SkillStore:
         roots: list[str | Path] | None = None,
         *,
         managed_root: str | Path | None = None,
+        limits: SkillStorageLimits | None = None,
+        write_validator: SkillWriteValidator | None = None,
+        shadow_managed: bool = False,
     ) -> None:
         self.roots = [Path(root) for root in (roots if roots is not None else default_skill_roots())]
         self.managed_root = Path(managed_root) if managed_root is not None else default_managed_skill_root()
+        self.limits = limits or SkillStorageLimits()
+        self._explicit_limits = limits is not None
+        self.write_validator = write_validator
+        self.shadow_managed = shadow_managed
+        if shadow_managed:
+            self._ensure_managed_root()
 
     def list(self) -> list[SkillEntry]:
-        return scan_skill_roots(self.roots, managed_root=self.managed_root)
+        entries = scan_skill_roots(self.roots, managed_root=self.managed_root)
+        if self.shadow_managed:
+            managed = {entry.qualified_name for entry in entries if entry.managed}
+            entries = [entry for entry in entries if entry.managed or entry.qualified_name not in managed]
+        return entries
 
     def view(self, name: str, file_path: str | None = None) -> SkillView:
+        """Read a skill. Digests and lengths describe original bytes, including frontmatter."""
+        return self._view_entry(self._resolve_skill(name), file_path)
+
+    def _view_entry(self, skill: SkillEntry, file_path: str | None = None) -> SkillView:
+        target = _resolve_skill_file(skill, file_path) if file_path else skill.skill_file
+        size = target.stat().st_size
+        with target.open("rb") as stream:
+            head = stream.read(8192)
+        kind: SkillContentKind = "text"
+        media_type = _media_type(head, target.name)
+        image_size = None
+        if file_path and media_type.startswith("image/") and _image_media_type(head):
+            kind = "image"
+            from PIL import Image, UnidentifiedImageError
+            try:
+                with Image.open(target) as picture:
+                    image_size = picture.size
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+                pass
+            content = f"Image asset: {file_path}."
+        elif file_path and not _text_probe(head, size):
+            kind = "binary"
+            content = f"Binary asset: {file_path}. Use path or skill_dir with document tools."
+        else:
+            if self._explicit_limits and size > self.limits.max_text_file_bytes:
+                raise SkillStoreError("Skill text file is too large.")
+            try:
+                content = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                if not file_path:
+                    raise
+                kind = "binary"
+                content = f"Binary asset: {file_path}. Use path or skill_dir with document tools."
+        metadata, linked = {}, {}
+        if not file_path:
+            metadata, content = read_skill_markdown_text(content)
+            linked = list_linked_files(skill.skill_dir)
+        return SkillView(skill, content, target, metadata, linked,
+                         file_path=Path(file_path).as_posix() if file_path else None,
+                         content_kind=kind, media_type=media_type, byte_length=size,
+                         sha256=_file_digest(target), image_size=image_size)
+
+    def read_bytes(self, name: str, file_path: str, *, max_bytes: int | None = None) -> SkillBinaryAsset:
         skill = self._resolve_skill(name)
-        if file_path:
-            target = _resolve_skill_file(skill, file_path)
-            return SkillView(
-                skill=skill,
-                content=target.read_text(encoding="utf-8"),
-                path=target,
-                metadata={},
-                linked_files={},
-                file_path=Path(file_path).as_posix(),
-            )
-        metadata, body = read_skill_markdown(skill.skill_file)
-        return SkillView(
-            skill=skill,
-            content=body,
-            path=skill.skill_file,
-            metadata=metadata,
-            linked_files=list_linked_files(skill.skill_dir),
-        )
+        target = _resolve_skill_file(skill, file_path)
+        limit = self.limits.max_binary_file_bytes if max_bytes is None else max_bytes
+        if type(limit) is not int or limit < 1:
+            raise SkillStoreError("max_bytes must be a positive integer.")
+        data = _read_limited(target, limit)
+        return SkillBinaryAsset(skill, Path(file_path).as_posix(), _media_type(data[:8192], target.name),
+                                data, hashlib.sha256(data).hexdigest())
+
+    def save_directory(self, source_dir: str | Path, *, name: str | None = None,
+                       category: str | None = None, overwrite: bool = False) -> SkillView:
+        source = Path(source_dir)
+        if source.is_symlink() or not source.is_dir():
+            raise SkillValidationError("source_dir must be a real skill directory.")
+        source = source.resolve()
+        if _is_relative_to(source, self.managed_root) or _is_relative_to(self.managed_root, source):
+            raise SkillValidationError("Source and managed skill directories must not overlap.")
+        files: dict[str, bytes] = {}
+        def walk(directory: Path, depth: int) -> None:
+            if depth > self.limits.max_directory_depth:
+                raise SkillValidationError("Skill directory is too deep.")
+            with os.scandir(directory) as entries:
+                for item in sorted(entries, key=lambda item: item.name):
+                    if item.is_symlink() or item.name.startswith("."):
+                        raise SkillValidationError(f"Hidden paths and symlinks are not allowed: {item.name}")
+                    relative = Path(item.path).relative_to(source)
+                    if depth == 0 and item.name != "SKILL.md" and item.name not in _LINKED_DIRS:
+                        raise SkillValidationError(f"Unsupported top-level skill path: {item.name}")
+                    if item.is_dir(follow_symlinks=False):
+                        if depth == 0 and item.name == "SKILL.md":
+                            raise SkillValidationError("SKILL.md must be a regular file.")
+                        walk(Path(item.path), depth + 1)
+                    elif item.is_file(follow_symlinks=False):
+                        if depth == 0 and item.name != "SKILL.md":
+                            raise SkillValidationError("Linked assets must be inside a skill subdirectory.")
+                        if len(files) >= self.limits.max_package_files:
+                            raise SkillValidationError("Skill contains too many files.")
+                        limit = (self.limits.max_text_file_bytes if relative.parts[0] in
+                                 {"SKILL.md", "references", "scripts"} else self.limits.max_binary_file_bytes)
+                        data = _read_limited(Path(item.path), limit)
+                        _validate_asset(relative.as_posix(), data, self.limits)
+                        files[relative.as_posix()] = data
+                        if sum(map(len, files.values())) > self.limits.max_skill_total_bytes:
+                            raise SkillValidationError("Skill exceeds total byte limit.")
+                    else:
+                        raise SkillValidationError(f"Skill contains a non-regular file: {relative}")
+        walk(source, 0)
+        if "SKILL.md" not in files:
+            raise SkillValidationError("Skill directory must contain SKILL.md.")
+        metadata, body = read_skill_markdown_text(_ensure_text(files["SKILL.md"]))
+        resolved_name = _clean_name(name or metadata.get("name"), field="Skill name")
+        resolved_category = _clean_optional_name(category if category is not None else metadata.get("category"),
+                                                 field="Skill category")
+        metadata.update(name=resolved_name, description=_skill_description(
+            body, description=None, metadata_description=metadata.get("description")))
+        if resolved_category:
+            metadata["category"] = resolved_category
+        else:
+            metadata.pop("category", None)
+        rendered = _format_skill_markdown(metadata, body)
+        parsed, parsed_body = read_skill_markdown_text(rendered)
+        if parsed != metadata or parsed_body != body.strip():
+            raise SkillValidationError("Skill frontmatter must survive YAML serialization.")
+        files["SKILL.md"] = rendered.encode("utf-8")
+        if len(files["SKILL.md"]) > self.limits.max_text_file_bytes or sum(map(len, files.values())) > self.limits.max_skill_total_bytes:
+            raise SkillValidationError("Normalized skill exceeds storage limits.")
+        return self._commit_files(files, resolved_name, resolved_category, metadata,
+                                  operation="save_directory", overwrite=overwrite)
 
     def install(
         self,
@@ -222,50 +419,84 @@ class SkillStore:
         elif "category" in normalized_metadata:
             normalized_metadata.pop("category", None)
 
-        destination = self._skill_destination(resolved_name, resolved_category)
-        qualified_name = f"{resolved_category}/{resolved_name}" if resolved_category else resolved_name
-        self._ensure_install_available(destination, qualified_name)
-        destination.mkdir(parents=True)
-        (destination / "SKILL.md").write_text(
-            _format_skill_markdown(normalized_metadata, body),
-            encoding="utf-8",
+        data = _format_skill_markdown(normalized_metadata, body).encode("utf-8")
+        if self._explicit_limits and (
+            len(data) > self.limits.max_text_file_bytes or len(data) > self.limits.max_skill_total_bytes
+        ):
+            raise SkillValidationError("Normalized skill exceeds storage limits.")
+        return self._commit_files(
+            {"SKILL.md": data},
+            resolved_name, resolved_category, normalized_metadata, operation="install",
         )
-        return self._view_installed(destination)
 
     def _install_package(self, content: bytes, filename: str) -> SkillView:
-        if len(content) > MAX_SKILL_PACKAGE_BYTES:
+        if len(content) > self.limits.max_package_bytes:
             raise SkillStoreError("Skill package is too large.")
         try:
             with ZipFile(io.BytesIO(content)) as archive:
-                members = _skill_package_members(archive)
-                skill_md_member = next((member for member, path in members if path.as_posix() == "SKILL.md"), None)
-                if skill_md_member is None:
-                    raise SkillStoreError("Skill package must contain SKILL.md.")
-                metadata, _body = read_skill_markdown_text(archive.read(skill_md_member).decode("utf-8"))
-                package_name = Path(filename).stem
-                name = _clean_name(metadata.get("name") or package_name, field="Skill name")
+                members = _skill_package_members(archive, self.limits if self._explicit_limits else None)
+                files = {path.as_posix(): archive.read(member) for member, path in members}
+                metadata, _ = read_skill_markdown_text(files["SKILL.md"].decode("utf-8"))
+                name = _clean_name(metadata.get("name") or Path(filename).stem, field="Skill name")
                 category = _clean_optional_name(metadata.get("category"), field="Skill category")
-                qualified_name = f"{category}/{name}" if category else name
-                destination = self._skill_destination(name, category)
-                self._ensure_install_available(destination, qualified_name)
-                self.managed_root.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(prefix=".skill-install-", dir=self.managed_root) as temp:
-                    staged = Path(temp) / "skill"
-                    staged.mkdir()
-                    staged_root = staged.resolve()
-                    for member, relative_path in members:
-                        target = (staged / relative_path).resolve()
-                        if not _is_relative_to(target, staged_root):
-                            raise SkillStoreError("Skill package contains an unsafe path.")
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(archive.read(member))
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(staged), str(destination))
-                return self._view_installed(destination)
+                if self._explicit_limits and sum(map(len, files.values())) > self.limits.max_skill_total_bytes:
+                    raise SkillValidationError("Skill exceeds total byte limit.")
+                return self._commit_files(files, name, category, metadata, operation="install")
         except UnicodeDecodeError as exc:
             raise SkillStoreError("SKILL.md must be UTF-8 text.") from exc
         except BadZipFile as exc:
             raise SkillStoreError("Skill package is not a valid zip file.") from exc
+
+    def _check_write_available(self, destination: Path, qualified_name: str, overwrite: bool) -> None:
+        if not overwrite:
+            self._ensure_install_available(destination, qualified_name)
+            return
+        matches = [entry for entry in self.list() if entry.qualified_name == qualified_name]
+        if matches and not any(entry.managed for entry in matches) and not self.shadow_managed:
+            raise SkillPermissionError("Updating a read-only skill requires shadow_managed=True.")
+        if destination.exists() and not (destination / "SKILL.md").is_file():
+            raise SkillStoreError(f"Skill directory already exists: {destination}")
+
+    def _commit_files(self, files: dict[str, bytes], name: str, category: str | None,
+                      metadata: dict[str, Any], *, operation: Literal["install", "save_directory"],
+                      overwrite: bool = False) -> SkillView:
+        self._ensure_managed_root()
+        destination = self._skill_destination(name, category)
+        qualified = f"{category}/{name}" if category else name
+        self._check_write_available(destination, qualified, overwrite)
+        if self.write_validator is not None:
+            for file_path, data in sorted(files.items()):
+                try:
+                    text = data.decode("utf-8") if b"\0" not in data else None
+                except UnicodeDecodeError:
+                    text = None
+                self.write_validator(SkillWriteContext(
+                    operation, qualified, None if file_path == "SKILL.md" else file_path,
+                    dict(metadata), text, data if text is None else None, _media_type(data[:8192], file_path)))
+        with _skill_lock(self.managed_root, qualified):
+            self._check_write_available(destination, qualified, overwrite)
+            with tempfile.TemporaryDirectory(prefix=".skill-save-", dir=self.managed_root) as temp:
+                (Path(temp) / ".dagent-staging").touch()
+                staged, backup = Path(temp) / "skill", Path(temp) / "backup"
+                staged.mkdir()
+                for file_path, data in files.items():
+                    target = staged / file_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                replaced = destination.exists()
+                if replaced:
+                    destination.rename(backup)
+                try:
+                    staged.rename(destination)
+                except BaseException:
+                    if replaced:
+                        backup.rename(destination)
+                    raise
+        return self._view_installed(destination)
 
     def _skill_destination(self, name: str, category: str | None) -> Path:
         managed_root = self.managed_root.resolve()
@@ -294,13 +525,7 @@ class SkillStore:
             metadata=metadata,
             managed=True,
         )
-        return SkillView(
-            skill=skill,
-            content=body,
-            path=skill_file,
-            metadata=metadata,
-            linked_files=list_linked_files(resolved_dir),
-        )
+        return self._view_entry(skill)
 
     def _ensure_managed_root(self) -> None:
         managed = self.managed_root.resolve()
@@ -311,8 +536,18 @@ class SkillStore:
 class SkillsCapabilityProvider:
     """Registers the low-risk skill discovery tools."""
 
-    def __init__(self, skill_roots: list[str | Path] | None = None) -> None:
-        self.store = SkillStore(skill_roots)
+    def __init__(self, skill_roots: list[str | Path] | None = None, *,
+                 store: SkillStoreProtocol | None = None, read_store: SkillStoreProtocol | None = None,
+                 enable_authoring: bool = False, authoring_risk: RiskLevel = "high") -> None:
+        if store is not None and skill_roots is not None:
+            raise ValueError("Pass either store or skill_roots.")
+        self.write_store = store if store is not None else SkillStore(skill_roots)
+        self.store = read_store if read_store is not None else self.write_store
+        self.enable_authoring = enable_authoring
+        self.authoring_risk = authoring_risk
+        if enable_authoring and not isinstance(self.write_store, MutableSkillStoreProtocol):
+            raise SkillStoreError("Skill authoring requires a mutable skill store.")
+        _validate_risk(authoring_risk)
 
     def register_into(self, catalog: CapabilityCatalog) -> None:
         catalog.register(
@@ -324,10 +559,14 @@ class SkillsCapabilityProvider:
                     "type": "object",
                     "properties": {
                         "category": {"type": "string", "description": "Optional category filter."},
+                        "query": {"type": "string", "description": "Search names, descriptions, tags and formats."},
+                        "kind": {"type": "string", "description": "Optional skill kind filter."},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "Require all tags."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matches."},
                     },
                 },
                 policy=CapabilityPolicy(risk="low"),
-                config={"roots": [str(root) for root in self.store.roots]},
+                config={"roots": [str(root) for root in self.store.roots]} if isinstance(self.store, SkillStore) else {},
             ),
             self._list,
             supports_context=True,
@@ -349,11 +588,15 @@ class SkillsCapabilityProvider:
                     "required": ["name"],
                 },
                 policy=CapabilityPolicy(risk="low"),
-                config={"roots": [str(root) for root in self.store.roots]},
+                config={"roots": [str(root) for root in self.store.roots]} if isinstance(self.store, SkillStore) else {},
             ),
             self._view,
             supports_context=True,
         )
+
+        if self.enable_authoring:
+            for binding in skill_authoring_tools(self.write_store, risk=self.authoring_risk):
+                catalog.register(binding.definition, binding.handler, supports_context=True)
 
     def _list(
         self,
@@ -365,6 +608,18 @@ class SkillsCapabilityProvider:
         category = invocation.arguments.get("category")
         try:
             skills = _visible_skills(self.store.list(), _context_skills(context))
+            arguments = dict(query=invocation.arguments.get("query"), kind=invocation.arguments.get("kind"),
+                             tags=invocation.arguments.get("tags"), category=category,
+                             limit=invocation.arguments.get("limit"))
+            # Validate before delegating; apply scope and limit after backend ranking.
+            _search_skills((), **arguments)
+            if isinstance(self.store, _SearchableSkillStore):
+                visible = {(entry.qualified_name, entry.skill_file) for entry in skills}
+                backend_arguments = {**arguments, "limit": None}
+                skills = [entry for entry in self.store.search(**backend_arguments)
+                          if (entry.qualified_name, entry.skill_file) in visible][:arguments["limit"]]
+            else:
+                skills = _search_skills(skills, **arguments)
         except SkillStoreError as exc:
             return _failed(invocation, str(exc), _error_payload(exc))
         if category:
@@ -404,7 +659,20 @@ class SkillsCapabilityProvider:
             )
         except SkillStoreError as exc:
             return _failed(invocation, str(exc), _error_payload(exc))
-        return _completed(invocation, view.as_payload())
+        payload = view.as_payload()
+        if view.content_kind == "image":
+            try:
+                asset = self.store.read_bytes(name, invocation.arguments["file_path"],
+                                               max_bytes=current_image_policy().max_image_bytes)
+                media, width, height = inspect_image(asset.data, current_image_policy())
+                payload.update(media_type=media, width=width, height=height,
+                               byte_length=len(asset.data), sha256=asset.sha256)
+            except (ImageInputError, SkillStoreError) as exc:
+                return CapabilityResult.failed(invocation, str(exc), stop_reason="ImageInputError")
+            return CapabilityResult.completed(invocation, json.dumps(payload, ensure_ascii=False), value=payload,
+                                               images=(ImageData.from_bytes(asset.data, media_type=media),),
+                                               policy_decision=invocation.boundary.policy_decision())
+        return _completed(invocation, payload)
 
 
 def default_managed_skill_root() -> Path:
@@ -483,7 +751,10 @@ def _skill_files(root: Path) -> list[Path]:
         return []
     if (root / "SKILL.md").is_file():
         return [root / "SKILL.md"]
-    return sorted(path for path in root.rglob("SKILL.md") if path.is_file())
+    return sorted(path for path in root.rglob("SKILL.md")
+                  if path.is_file() and not any(parent.name.startswith(".skill-save-")
+                      and (root / parent / ".dagent-staging").is_file()
+                      for parent in path.relative_to(root).parents))
 
 
 def _category_for(root: Path, skill_file: Path) -> str | None:
@@ -576,22 +847,25 @@ def _filename_skill_name(filename: str | None) -> str:
     return Path(filename).stem
 
 
-def _skill_package_members(archive: ZipFile) -> list[tuple[Any, Path]]:
+def _skill_package_members(archive: ZipFile, limits: SkillStorageLimits | None = None) -> list[tuple[Any, Path]]:
+    limits = limits or SkillStorageLimits(max_binary_file_bytes=MAX_SKILL_PACKAGE_FILE_BYTES)
     files = [member for member in archive.infolist() if not member.is_dir()]
-    if len(files) > MAX_SKILL_PACKAGE_FILES:
+    if len(files) > limits.max_package_files:
         raise SkillStoreError("Skill package contains too many files.")
     raw_paths: list[tuple[Any, Path]] = []
     for member in archive.infolist():
         text_path = member.filename.replace("\\", "/")
         path = Path(text_path)
         directory_depth = len(path.parts) if member.is_dir() else len(path.parts) - 1
-        if directory_depth > MAX_SKILL_PACKAGE_DIRECTORY_DEPTH:
+        if directory_depth > limits.max_directory_depth:
             raise SkillStoreError(
                 f"Skill package paths may contain at most {MAX_SKILL_PACKAGE_DIRECTORY_DEPTH} directories: {member.filename}"
             )
         if member.is_dir():
             continue
-        if member.file_size > MAX_SKILL_PACKAGE_FILE_BYTES:
+        file_limit = (limits.max_binary_file_bytes if any(part in {"assets", "templates"} for part in path.parts[:-1])
+                      else limits.max_text_file_bytes)
+        if member.file_size > file_limit:
             raise SkillStoreError(f"Skill package file is too large: {member.filename}")
         if (member.external_attr >> 16) & 0o170000 == 0o120000:
             raise SkillStoreError(f"Skill package contains a symlink: {member.filename}")
@@ -712,4 +986,334 @@ __all__ = [
     "default_skill_roots",
     "list_linked_files",
     "scan_skill_roots",
+    "SkillStoreProtocol",
+    "MutableSkillStoreProtocol",
+    "SkillStorageLimits",
+    "SkillBinaryAsset",
+    "SkillWriteContext",
+    "SkillWriteValidator",
+    "SkillValidationError",
+    "skill_authoring_tools",
+    "builtin_skill_dir",
+    "load_builtin_skill",
 ]
+
+
+_LINKED_DIRS = {"references", "templates", "assets", "scripts"}
+_WRITE_LOCKS: dict[Path, threading.RLock] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _skill_lock(root: Path, name: str) -> Iterator[None]:
+    lock_dir = root / ".dagent-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / hashlib.sha256(name.encode("utf-8")).hexdigest()
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.setdefault(lock_path.resolve(), threading.RLock())
+    with lock, lock_path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _read_limited(path: Path, limit: int) -> bytes:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise SkillValidationError(f"Expected a regular file: {path.name}")
+    if path.stat().st_size > limit:
+        raise SkillStoreError(f"Skill file exceeds {limit} bytes: {path.name}")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise SkillStoreError(f"Skill file exceeds {limit} bytes: {path.name}")
+    return data
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _image_media_type(head: bytes) -> str | None:
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _media_type(head: bytes, filename: str) -> str:
+    image = _image_media_type(head)
+    if image:
+        return image
+    suffix = Path(filename).suffix.lower()
+    if head.startswith(b"PK\x03\x04"):
+        office = {
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }
+        return office.get(suffix, "application/zip")
+    return mimetypes.guess_type(filename)[0] or ("text/plain" if _text_probe(head, len(head)) else "application/octet-stream")
+
+
+def _text_probe(head: bytes, size: int) -> bool:
+    if b"\0" in head:
+        return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(head, final=size <= len(head))
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _validate_asset(file_path: str, data: bytes, limits: SkillStorageLimits) -> None:
+    folder = Path(file_path).parts[0]
+    if folder in {"SKILL.md", "references", "scripts"}:
+        if b"\0" in data:
+            raise SkillValidationError(f"Expected UTF-8 text: {file_path}")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SkillValidationError(f"Expected UTF-8 text: {file_path}") from exc
+    elif folder == "assets" and (_image_media_type(data) or Path(file_path).suffix.lower() in
+                                  {".png", ".jpg", ".jpeg", ".webp", ".gif"}):
+        try:
+            inspect_image(data, current_image_policy())
+        except ImageInputError as exc:
+            raise SkillValidationError(str(exc)) from exc
+    elif folder == "templates" and data.startswith(b"PK\x03\x04"):
+        try:
+            with ZipFile(io.BytesIO(data)) as archive:
+                members = archive.infolist()
+                if len(members) > limits.max_nested_archive_entries:
+                    raise SkillValidationError("Template archive has too many entries.")
+                total = 0
+                for member in members:
+                    path = Path(member.filename.replace("\\", "/"))
+                    if path.is_absolute() or ".." in path.parts or (member.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise SkillValidationError("Template archive contains an unsafe path.")
+                    total += member.file_size
+                    if total > limits.max_nested_archive_uncompressed_bytes:
+                        raise SkillValidationError("Template archive is too large when uncompressed.")
+                    if member.file_size and (member.compress_size == 0 or
+                        (member.file_size >= 64 * 1024 and member.file_size > member.compress_size * 100)):
+                        raise SkillValidationError("Template archive compression ratio is too large.")
+        except BadZipFile as exc:
+            raise SkillValidationError("Template is not a valid ZIP/OOXML container.") from exc
+
+
+def _search_skills(skills: Sequence[SkillEntry], *, query: str | None = None, kind: str | None = None,
+                   tags: list[str] | None = None, limit: int | None = None,
+                   category: str | None = None) -> list[SkillEntry]:
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise SkillStoreError("limit must be a positive integer.")
+    if query is not None and not isinstance(query, str):
+        raise SkillStoreError("query must be a string.")
+    if kind is not None and not isinstance(kind, str):
+        raise SkillStoreError("kind must be a string.")
+    if tags is not None and (not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags)):
+        raise SkillStoreError("tags must be a list of strings.")
+    words = (query or "").casefold().split()
+    ranked = []
+    for entry in skills:
+        if category and entry.category != str(category):
+            continue
+        if kind is not None and entry.metadata.get("kind") != kind:
+            continue
+        entry_tags = entry.metadata.get("tags", [])
+        entry_tags = [entry_tags] if isinstance(entry_tags, str) else entry_tags
+        if tags and (not isinstance(entry_tags, list) or not set(tags).issubset(entry_tags)):
+            continue
+        haystack = " ".join([entry.name, entry.qualified_name, entry.description, entry.category or "",
+                              str(entry_tags), str(entry.metadata.get("formats", []))]).casefold()
+        if not all(word in haystack for word in words):
+            continue
+        score = sum(4 if word in entry.qualified_name.casefold() else 1 for word in words)
+        ranked.append((-score, entry.qualified_name, str(entry.skill_file), entry))
+    if words:
+        ranked.sort(key=lambda item: item[:3])
+    return [item[3] for item in ranked][:limit]
+
+
+@runtime_checkable
+class _SearchableSkillStore(Protocol):
+    def search(self, *, query: str | None = None, kind: str | None = None,
+               tags: list[str] | None = None, limit: int | None = None,
+               category: str | None = None) -> list[SkillEntry]: ...
+
+
+class _FallbackSkillStoreView:
+    """Read-only primary/fallback view; writes remain owned by the primary store."""
+
+    def __init__(self, primary: SkillStoreProtocol, fallback: SkillStoreProtocol, *, shadow_names: bool = True) -> None:
+        self.primary, self.fallback, self.shadow_names = primary, fallback, shadow_names
+
+    def list(self) -> list[SkillEntry]:
+        primary = self.primary.list()
+        qualified = {entry.qualified_name for entry in primary}
+        names = {entry.name for entry in primary} if self.shadow_names else set()
+        return [*primary, *(entry for entry in self.fallback.list()
+                            if entry.qualified_name not in qualified and entry.name not in names)]
+
+    def search(self, *, query: str | None = None, kind: str | None = None,
+               tags: list[str] | None = None, limit: int | None = None,
+               category: str | None = None) -> list[SkillEntry]:
+        arguments = dict(query=query, kind=kind, tags=tags, limit=None, category=category)
+        _search_skills((), **{**arguments, "limit": limit})
+        visible = {(entry.qualified_name, entry.skill_file) for entry in self.list()}
+        results = []
+        seen = set()
+        for store in (self.primary, self.fallback):
+            matches = (store.search(**arguments) if isinstance(store, _SearchableSkillStore)
+                       else _search_skills(store.list(), **arguments))
+            for entry in matches:
+                key = (entry.qualified_name, entry.skill_file)
+                if key in visible and key not in seen:
+                    seen.add(key)
+                    results.append(entry)
+        return results[:limit]
+
+    def _owner(self, name: str) -> tuple[SkillStoreProtocol, str]:
+        matches = _find_skill_matches(name, self.list())
+        if len(matches) > 1:
+            raise SkillAmbiguousError(name, matches)
+        if not matches:
+            raise SkillNotFoundError(f"Skill '{name}' was not found.")
+        entry = matches[0]
+        owner = self.primary if any(item.skill_file == entry.skill_file for item in self.primary.list()) else self.fallback
+        return owner, entry.qualified_name
+
+    def view(self, name: str, file_path: str | None = None) -> SkillView:
+        owner, name = self._owner(name)
+        return owner.view(name, file_path)
+
+    def read_bytes(self, name: str, file_path: str, *, max_bytes: int | None = None) -> SkillBinaryAsset:
+        owner, name = self._owner(name)
+        return owner.read_bytes(name, file_path, max_bytes=max_bytes)
+
+    def exists(self, qualified_name: str) -> bool:
+        return any(entry.qualified_name == qualified_name for entry in self.list())
+
+
+def builtin_skill_dir(name: str) -> Path:
+    """Return a public bundled skill directory."""
+    if name != "skill-creator":
+        raise SkillNotFoundError(f"Built-in skill '{name}' was not found.")
+    return Path(__file__).resolve().parent.parent / "resources" / "skills" / name
+
+
+def load_builtin_skill(name: str) -> SkillView:
+    return SkillStore([builtin_skill_dir(name)]).view(name)
+
+
+def _validate_risk(risk: str) -> None:
+    if risk not in {"low", "medium", "high"}:
+        raise ValueError("risk must be low, medium or high.")
+
+
+def skill_authoring_tools(store: MutableSkillStoreProtocol | None = None, *,
+                          save_root: str | Path | None = None,
+                          read_roots: Sequence[str | Path] | None = None,
+                          shadow_managed: bool | None = None, risk: RiskLevel = "high",
+                          limits: SkillStorageLimits | None = None,
+                          write_validator: SkillWriteValidator | None = None) -> tuple[CapabilityBinding, ...]:
+    """Create the opt-in skill.save binding for an explicit mutable store or save root."""
+    _validate_risk(risk)
+    if store is not None:
+        if any(value is not None for value in (save_root, read_roots, shadow_managed, limits, write_validator)):
+            raise ValueError("store cannot be combined with local skill store configuration.")
+        if not isinstance(store, MutableSkillStoreProtocol):
+            raise SkillStoreError("Skill authoring requires a mutable store.")
+    else:
+        if save_root is None:
+            raise ValueError("Pass store or save_root for skill authoring.")
+        store = SkillStore([*(read_roots or ()), save_root], managed_root=save_root, limits=limits,
+                           write_validator=write_validator,
+                           shadow_managed=bool(read_roots) if shadow_managed is None else shadow_managed)
+
+    def save(invocation: CapabilityInvocation, *, context: Any = None, callbacks: Any = None) -> CapabilityResult:
+        try:
+            workspace = getattr(context, "workspace_path", None) or _WORKSPACE_ROOT.get()
+            if workspace is None:
+                raise SkillStoreError("skill.save requires an active workspace.")
+            workspace = Path(workspace).resolve()
+            value = invocation.arguments.get("source_dir")
+            if not isinstance(value, str) or not value:
+                raise SkillValidationError("source_dir must be a nonempty string.")
+            candidate = workspace / value
+            resolved = candidate.resolve()
+            if not _is_relative_to(resolved, workspace):
+                raise SkillPermissionError("Skill source must stay inside the workspace.")
+            try:
+                lexical = candidate.relative_to(workspace)
+            except ValueError as exc:
+                raise SkillPermissionError("Skill source must stay inside the workspace.") from exc
+            current = workspace
+            for part in lexical.parts:
+                current /= part
+                if current.is_symlink():
+                    raise SkillPermissionError("Skill source cannot contain symlinks.")
+            enforce_path_allowed(candidate, invocation.boundary, workspace)
+            paths = RuntimePaths.current(workspace, getattr(context, "runtime_directory", None))
+            if paths.is_runtime_path(candidate) or any(
+                _is_relative_to(resolved, root) or _is_relative_to(root, resolved)
+                for root in (paths.logical_root, paths.root)
+            ):
+                raise SkillPermissionError("Skill source must not contain or enter runtime storage.")
+            name = invocation.arguments.get("name")
+            category = invocation.arguments.get("category")
+            overwrite = invocation.arguments.get("overwrite", False)
+            if type(overwrite) is not bool:
+                raise SkillValidationError("overwrite must be a boolean.")
+            if any(value is not None and not isinstance(value, str) for value in (name, category)):
+                raise SkillValidationError("name and category must be strings.")
+            if overwrite and _context_skills(context) is not None:
+                metadata, _ = read_skill_markdown(resolved / "SKILL.md")
+                resolved_name = _clean_name(name or metadata.get("name"), field="Skill name")
+                resolved_category = _clean_optional_name(category if category is not None else metadata.get("category"),
+                                                         field="Skill category")
+                qualified = f"{resolved_category}/{resolved_name}" if resolved_category else resolved_name
+                existing = [entry for entry in store.list() if entry.qualified_name == qualified]
+                if existing and not any(_find_skill_matches(visible, existing) for visible in _context_skills(context) or ()):
+                    raise SkillPermissionError(f"Skill '{qualified}' is not visible for updates.")
+            view = store.save_directory(resolved, name=name, category=category, overwrite=overwrite)
+            return _completed(invocation, view.as_payload())
+        except (SkillStoreError, OSError, PermissionError) as exc:
+            return _failed(invocation, str(exc), {"error": str(exc)})
+
+    definition = CapabilityDefinition(
+        id="skill.save", kind="skill", policy=CapabilityPolicy(risk=risk), parallel_safe=False,
+        description=("Validate and save a prepared workspace skill directory into managed skill storage. "
+                     "Read the 'skill-creator' skill first when available. Set overwrite=true to update a skill."),
+        parameters={"type": "object", "properties": {
+            "source_dir": {"type": "string", "description": "Workspace skill directory containing SKILL.md."},
+            "name": {"type": "string", "description": "Optional skill name override."},
+            "category": {"type": "string", "description": "Optional category override; empty clears category."},
+            "overwrite": {"type": "boolean", "default": False, "description": "Update an existing managed skill."},
+        }, "required": ["source_dir"], "additionalProperties": False},
+    )
+    return (CapabilityBinding(definition, save, supports_context=True),)

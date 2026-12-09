@@ -21,6 +21,9 @@ class PromptSkill:
 
     name: str
     description: str = ""
+    kind: str | None = None
+    formats: tuple[str, ...] = ()
+    ask_before_use: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,7 @@ class PromptRequest:
     variables: dict[str, Any] = field(default_factory=dict)
     workspace_path: str | Path | None = None
     context_management: bool = False
+    available_capability_ids: tuple[str, ...] = ()
 
 
 class PromptBuilder:
@@ -55,7 +59,7 @@ class PromptBuilder:
                 _named_section("Extra System Prompt", request.extra_system_prompt)
             )
         if request.skills:
-            system_sections.append(_skills_section(request.skills))
+            system_sections.append(_skills_section(request.skills, request.available_capability_ids))
         if request.tools:
             system_sections.append(_tools_section(request.tools))
         if request.context:
@@ -100,8 +104,8 @@ def _tools_section(tools: list[CapabilityDefinition]) -> str:
     return "\n".join(lines)
 
 
-def _skills_section(skills: list[PromptSkill]) -> str:
-    ordered = sorted(skills, key=lambda skill: (skill.name, skill.description))
+def _skills_section(skills: list[PromptSkill], available_capability_ids: tuple[str, ...] = ()) -> str:
+    ordered = sorted(skills, key=lambda skill: (skill.name, skill.description, skill.kind or "", skill.formats, skill.ask_before_use))
     rich_lines: list[str] = []
     name_lines: list[str] = []
     rich_chars = 0
@@ -146,6 +150,15 @@ def _skills_section(skills: list[PromptSkill]) -> str:
         *name_lines,
         "</available_skills>",
     ]
+    categories = [skill.name.rpartition("/")[0] for skill in ordered if "/" in skill.name]
+    if "tool.ui_select" in available_capability_ids and (
+        any(skill.ask_before_use for skill in ordered) or len(categories) != len(set(categories))
+    ):
+        lines.append("- When no specific skill is named, use `tool_ui_select` to ask the user which matching template or scenario to use.")
+    if (name_lines or omitted_skill_count) and "skill.list" in available_capability_ids and (
+        "tool.ui_select" in available_capability_ids or any(skill.kind or skill.formats or skill.ask_before_use for skill in ordered)
+    ):
+        lines.append("- Use `skill_list` with query, kind or tags to find relevant entries outside the full-description index.")
     if omitted_skill_count:
         lines.append(
             f"<skill_index_status omitted_skill_count=\"{omitted_skill_count}\" />"
@@ -157,6 +170,15 @@ def _skill_json_line(skill: PromptSkill, *, include_description: bool) -> str:
     payload = [skill.name]
     if include_description:
         payload.append(skill.description)
+        metadata = {}
+        if skill.kind:
+            metadata["kind"] = skill.kind
+        if skill.formats:
+            metadata["formats"] = list(skill.formats)
+        if skill.ask_before_use:
+            metadata["ask"] = True
+        if metadata:
+            payload.append(metadata)
     return (
         json.dumps(
             payload,

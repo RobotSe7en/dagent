@@ -192,3 +192,11 @@ checkpoint 的序列化形状和 schema version。`UserMessage.purpose` 默认�
 它只控制进程内保留，不进入 plan 或指纹。默认 `None`；`derive` 区分省略（继承）
 与显式 `None`（无限）。查询、审批、缓存归属和内存语义见
 [Runner 配置](runner-and-configuration.md)。
+
+## 技能编写与沉淀导出
+
+`SkillStoreProtocol`, `MutableSkillStoreProtocol`, `SkillStorageLimits`, `SkillBinaryAsset`, `SkillWriteContext`, `SkillWriteValidator`, `SkillValidationError`, `skill_authoring_tools`, `builtin_skill_dir`, `load_builtin_skill`, `PromptSkill`.
+
+`Runner.distill_skills`, `Runner.wait_for_distillations`, `SkillDistillationConfig`, `SkillDistillationPolicy`, `SkillDistillationSignal`, `SkillDistillationAssessment`, `SkillDistillationTrigger`, `DistilledSkillRecord`, `SkillDistillationResult`, `evaluate_distillation_signals`.
+
+[使用指南](skill-distillation.md)。新增 Runner 配置均可选，`derive` 继承配置，自定义 Store 保持对象身份。

@@ -283,6 +283,7 @@ class ToolAgent:
                 profile=self.profile,
                 task_content="",
                 skills=skills,
+                available_capability_ids=tuple(d.id for d in self.loop.available_capabilities(capability_scope.capability_ids)),
                 context=self.prompt_context,
                 extra_system_prompt=self.extra_system_prompt,
                 workspace_path=workspace_path,

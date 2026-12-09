@@ -120,6 +120,30 @@ from dagent.schemas import (
 
 __version__ = "0.11.7"
 
+from dagent.capabilities.skills import (
+    SkillStoreProtocol,
+    MutableSkillStoreProtocol,
+    SkillStorageLimits,
+    SkillBinaryAsset,
+    SkillWriteContext,
+    SkillWriteValidator,
+    SkillValidationError,
+    skill_authoring_tools,
+    builtin_skill_dir,
+    load_builtin_skill,
+)
+from dagent.harness_runtime.skill_distillation import (
+    SkillDistillationConfig,
+    SkillDistillationTrigger,
+    DistilledSkillRecord,
+    SkillDistillationResult,
+    evaluate_distillation_signals,
+)
+from dagent.schemas.skill_distillation import (
+    SkillDistillationPolicy, SkillDistillationSignal, SkillDistillationAssessment,
+)
+from dagent.state import PromptSkill
+
 __all__ = [
     "ImageData", "ImageInputPolicy", "ImageReference", "ImageInputError",
     "ImageNormalizationPolicy", "ImageRequestPolicy", "ImageDecodeError", "ImageSnapshotError",
@@ -237,4 +261,23 @@ __all__ = [
     "tool",
     "validate_dag_input",
     "validate_dag_spec",
+    "SkillStoreProtocol",
+    "MutableSkillStoreProtocol",
+    "SkillStorageLimits",
+    "SkillBinaryAsset",
+    "SkillWriteContext",
+    "SkillWriteValidator",
+    "SkillValidationError",
+    "skill_authoring_tools",
+    "builtin_skill_dir",
+    "load_builtin_skill",
+    "SkillDistillationConfig",
+    "SkillDistillationTrigger",
+    "DistilledSkillRecord",
+    "SkillDistillationResult",
+    "evaluate_distillation_signals",
+    "SkillDistillationPolicy",
+    "SkillDistillationSignal",
+    "SkillDistillationAssessment",
+    "PromptSkill",
 ]

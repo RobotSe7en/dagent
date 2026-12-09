@@ -638,6 +638,8 @@ class Dag:
         target: CapabilityBinding | ToolAgent | str,
     ) -> tuple[str, str, str]:
         if isinstance(target, CapabilityBinding):
+            if target.definition.kind == "skill":
+                raise ValueError("Node target cannot be a skill capability; attach skills to an agent instead.")
             capability_id = target.definition.id
             self._capabilities[capability_id] = target
             return capability_id, target.definition.kind, target.definition.policy.risk

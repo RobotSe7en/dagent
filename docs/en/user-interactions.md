@@ -206,3 +206,10 @@ existing `tool_execution` observation's `assistant_message_id` and `call_id`;
 Hosts never assemble provider messages or fabricate tool results. See
 [Conversation Changes](conversation-changes.md) and
 [Tool Result Recovery](tool-result-recovery.md).
+
+## Option descriptions
+
+In the next release after 0.11.7, `UserInteractionOption` accepts optional
+`description` text for a secondary option summary. `None` is omitted from
+serialized requests; existing `id` and `label` usage is unchanged. This supports
+choices such as document templates while keeping presentation in the host.

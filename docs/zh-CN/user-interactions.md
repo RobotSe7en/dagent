@@ -174,3 +174,9 @@ SDK 时限；宿主可传入自己的值，例如 `1800`，也可自行计时并
 观察的 `assistant_message_id`、`call_id`，再用 `result_item_id` 定位结果消息。
 ACK 前保存必需资源。宿主无需拼接 provider 消息或伪造工具结果。详见
 [会话变化](conversation-changes.md)和[工具结果恢复](tool-result-recovery.md)。
+
+## 选项说明
+
+0.11.7 之后的下一版本中，`UserInteractionOption` 可传可选 `description` 作为选项的
+补充说明。值为 `None` 时序列化省略该字段，已有 `id`、`label` 用法保持有效。
+这可用于办公模板等选择场景，具体展示由宿主负责。

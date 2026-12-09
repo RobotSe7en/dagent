@@ -3,6 +3,29 @@
 dagent has released public SDK contracts. This page records user-facing changes
 that may require action when upgrading.
 
+## Unreleased: skill authoring and distillation (after 0.11.7)
+
+- `skill.list` gains optional filters; `tool.ui_select` options gain optional
+  descriptions. These change capability definitions. Finish pending review runs
+  with the old SDK before upgrading, or restart affected awaiting-review runs
+  containing either capability. Historical completed conversations remain usable.
+- `SkillView.as_payload()` adds content kind and asset metadata. Binary linked
+  files return metadata; replace code that catches `UnicodeDecodeError` with
+  `content_kind` handling. Existing text content remains available.
+- Authoring, the creator skill, and automatic distillation are opt-in. Configure
+  an explicit writable destination to enable distillation. Default tool IDs stay
+  `skill.list` and `skill.view`; new background state is separate from source
+  runs and uses the existing persisted run schemas.
+- Existing default roots and unconfigured large-text reading are preserved.
+  Explicit `SkillStorageLimits` applies configured quotas before installation;
+  the new aggregate ZIP quota is opt-in. Dot-prefixed skills remain discoverable.
+- Distillation result resources survive draft cleanup under the Runner's runtime
+  storage. Use the result's `workspace_path` and `runtime_directory` to resolve
+  references. Preserve source run plans when transferring results for file imports.
+
+See [the guide](skill-distillation.md) and the offline examples before enabling.
+
+
 ## Current Release Line
 
 The current package version is `0.11.7`.

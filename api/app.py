@@ -26,10 +26,10 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from api.agent_presets import (
@@ -83,6 +83,7 @@ from dagent import (
     SkillPermissionError,
     SkillStore,
     SkillStoreError,
+    SkillValidationError,
     Provider,
     default_skill_roots,
     ToolAgent,
@@ -142,6 +143,7 @@ ONLYOFFICE_TOKEN_SECONDS = 10 * 60
 ONLYOFFICE_EDIT_TOKEN_SECONDS = 24 * 60 * 60
 PROFILE_CONTENT_BYTES_LIMIT = 128 * 1024
 _DESIGN_ONLY_PROFILE_NAMES = frozenset({"dag_design"})
+_DISTILLATION_ONLY_PROFILE_NAMES = frozenset({"skill_distiller"})
 _MANAGED_PROFILE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]*[A-Za-z0-9][A-Za-z0-9._-]*$")
 _LOCAL_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -2400,6 +2402,8 @@ def _clean_agent_profile_name(value: str) -> str:
 
 
 def _resolve_agent_profile(name: str) -> AgentProfile:
+    if name in _DISTILLATION_ONLY_PROFILE_NAMES:
+        raise ValueError(f"Agent profile '{name}' is available only for skill distillation.")
     if name in _DESIGN_ONLY_PROFILE_NAMES:
         raise ValueError(f"Agent profile '{name}' is available only for DAG design.")
     managed_store = state.managed_profile_store()
@@ -2754,7 +2758,7 @@ def _profile_agent_capabilities() -> list[CapabilityDefinition]:
     profiles = _agent_profile_candidates()
     definitions: list[CapabilityDefinition] = []
     for source, profile in profiles:
-        if profile.name in _DESIGN_ONLY_PROFILE_NAMES:
+        if profile.name in _DESIGN_ONLY_PROFILE_NAMES | _DISTILLATION_ONLY_PROFILE_NAMES:
             continue
         try:
             name = clean_agent_preset_name(profile.name)
@@ -3299,6 +3303,20 @@ async def get_skill(name: str, file_path: str | None = None) -> dict[str, Any]:
         return state.skill_store().view(name, file_path=file_path).as_payload()
     except SkillStoreError as exc:
         raise _skill_http_exception(exc) from exc
+
+
+@app.get("/skills-raw/{name:path}")
+async def get_skill_raw(name: str, file_path: str = Query(min_length=1)) -> Response:
+    try:
+        asset = state.skill_store().read_bytes(name, file_path, max_bytes=25 * 1024 * 1024)
+    except SkillStoreError as exc:
+        raise _skill_http_exception(exc) from exc
+    disposition = "inline" if asset.media_type in {"image/png", "image/jpeg", "image/gif", "image/webp"} else "attachment"
+    filename = Path(file_path).name.replace("\r", "").replace("\n", "").replace('"', "")
+    return Response(asset.data, media_type=asset.media_type, headers={
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}",
+    })
 
 
 @app.post("/skills/install")
@@ -4111,6 +4129,8 @@ def _skill_http_exception(exc: SkillStoreError) -> HTTPException:
         )
     if isinstance(exc, SkillPermissionError):
         return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, SkillValidationError):
+        return HTTPException(status_code=422, detail=str(exc))
     return HTTPException(status_code=400, detail=str(exc))
 
 

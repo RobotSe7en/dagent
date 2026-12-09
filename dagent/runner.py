@@ -7,7 +7,7 @@ import hashlib
 import json
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -48,7 +48,11 @@ from dagent.capabilities.sandbox_context import (
     run_execution_context,
     sandbox_session_context,
 )
-from dagent.capabilities.skills import SkillStore, SkillsCapabilityProvider, visible_skills
+from dagent.capabilities.skills import (
+    SkillStore, SkillStoreProtocol, MutableSkillStoreProtocol, SkillStoreError, SkillStorageLimits,
+    SkillWriteValidator, SkillEntry, SkillsCapabilityProvider, visible_skills,
+    _FallbackSkillStoreView, builtin_skill_dir,
+)
 from dagent.capabilities.toolsets import BUILTIN_CAPABILITY_IDS
 from dagent.capabilities.workspace import workspace_context
 from dagent.capabilities.tools.runtime_paths import RuntimePaths, runtime_storage_context
@@ -86,6 +90,10 @@ from dagent.harness_runtime.stream_delivery import StreamDelivery, PersistenceDe
 from dagent.harness_runtime.context import ContextAssembler
 from dagent.harness_runtime.dag_design import design_dag as design_dag_candidate
 from dagent.harness_runtime.planner_skill import load_dag_generation_skill
+from dagent.harness_runtime.skill_distillation import (
+    SkillDistillationConfig, SkillDistillationResult, _SkillDistillationController,
+)
+from dagent.schemas.skill_distillation import SkillDistillationPolicy
 from dagent.harness_runtime.steering import (
     RunSteeringControl,
     run_steering_context,
@@ -163,6 +171,7 @@ from dagent.schemas import (
 )
 from dagent.schemas.run_id import validate_run_id
 from dagent.schemas.common import (
+    RiskLevel,
     validate_extra_system_prompt,
     validate_runtime_directory,
 )
@@ -191,6 +200,7 @@ class _ResolvedRuntime:
 
 
 _INHERIT_IMAGE_POLICY = object()
+_INHERIT_SKILLS = object()
 
 
 class Runner:
@@ -205,6 +215,15 @@ class Runner:
         capabilities: Iterable[CapabilityBinding] = (),
         validator: str | AgentProfile | ValidatorAgent | None = None,
         skill_roots: list[str | Path] | None = None,
+        managed_skill_root: str | Path | None = None,
+        skill_store: SkillStoreProtocol | None = None,
+        skill_shadow_managed: bool = False,
+        skill_limits: SkillStorageLimits | None = None,
+        skill_write_validator: SkillWriteValidator | None = None,
+        skill_authoring: bool = False,
+        skill_authoring_risk: RiskLevel = "high",
+        skill_prompt_selector: Callable[[Sequence[SkillEntry]], Sequence[PromptSkill]] | None = None,
+        skill_distillation: SkillDistillationConfig | None = None,
         mcp_servers: dict[str, dict[str, Any]] | None = None,
         profile_root: str | Path | None = None,
         sandbox: SandboxConfig | None = None,
@@ -242,7 +261,24 @@ class Runner:
             else None
         )
         self._closed = False
-        self._skill_provider = SkillsCapabilityProvider(skill_roots)
+        if skill_store is not None and (skill_roots is not None or managed_skill_root is not None
+                or skill_shadow_managed or skill_limits is not None or skill_write_validator is not None):
+            raise ValueError("skill_store cannot be combined with local skill store configuration.")
+        if skill_store is not None and not isinstance(skill_store, SkillStoreProtocol):
+            raise TypeError("skill_store must implement SkillStoreProtocol.")
+        self._skill_store = skill_store if skill_store is not None else SkillStore(
+            skill_roots, managed_root=managed_skill_root, shadow_managed=skill_shadow_managed,
+            limits=skill_limits, write_validator=skill_write_validator)
+        self._explicit_skill_target = managed_skill_root is not None or isinstance(skill_store, MutableSkillStoreProtocol)
+        self.skill_authoring = skill_authoring
+        self.skill_authoring_risk = skill_authoring_risk
+        self.skill_prompt_selector = skill_prompt_selector
+        read_store = self._skill_store
+        if skill_authoring:
+            read_store = _FallbackSkillStoreView(read_store, SkillStore([builtin_skill_dir("skill-creator")]))
+        self._skill_provider = SkillsCapabilityProvider(store=self._skill_store, read_store=read_store,
+            enable_authoring=skill_authoring, authoring_risk=skill_authoring_risk)
+        self.skill_distillation = skill_distillation
         self._registered_agent_configs: dict[str, ToolAgent] = {}
         self._registered_agent_runtime_configs: dict[str, dict[str, Any]] = {}
         self._run_checkpoints: dict[str, RunCheckpoint] = {}
@@ -263,6 +299,7 @@ class Runner:
             capabilities=initial_capabilities,
             validator=validator,
             skills_provider=self._skill_provider,
+            skill_prompt_selector=self.skill_prompt_selector,
             profile_root=self.profile_root,
             planner_frontend=planner_frontend,
             planner_skill=planner_skill,
@@ -270,6 +307,7 @@ class Runner:
             extra_system_prompt=self.extra_system_prompt,
             context_observability=self.context_observability,
         )
+        self._distillation = _SkillDistillationController(self, skill_distillation)
         self._local_tool_binding_ids.update(
             _capability_parts(capability)[0].id
             for capability in initial_capabilities
@@ -291,6 +329,15 @@ class Runner:
         capabilities: Iterable[CapabilityBinding] = (),
         validator: str | AgentProfile | ValidatorAgent | None = None,
         skill_roots: list[str | Path] | None = None,
+        managed_skill_root: str | Path | None = None,
+        skill_store: SkillStoreProtocol | None = None,
+        skill_shadow_managed: bool = False,
+        skill_limits: SkillStorageLimits | None = None,
+        skill_write_validator: SkillWriteValidator | None = None,
+        skill_authoring: bool = False,
+        skill_authoring_risk: RiskLevel = "high",
+        skill_prompt_selector: Callable[[Sequence[SkillEntry]], Sequence[PromptSkill]] | None = None,
+        skill_distillation: SkillDistillationConfig | None = None,
         mcp_servers: dict[str, dict[str, Any]] | None = None,
         profile_root: str | Path | None = None,
         sandbox: SandboxConfig | None = None,
@@ -322,6 +369,11 @@ class Runner:
             capabilities=capabilities,
             validator=resolved_validator,
             skill_roots=skill_roots,
+            managed_skill_root=managed_skill_root, skill_store=skill_store,
+            skill_shadow_managed=skill_shadow_managed, skill_limits=skill_limits,
+            skill_write_validator=skill_write_validator, skill_authoring=skill_authoring,
+            skill_authoring_risk=skill_authoring_risk, skill_prompt_selector=skill_prompt_selector,
+            skill_distillation=skill_distillation,
             mcp_servers=resolved_mcp_servers,
             profile_root=resolved_profile_root,
             sandbox=sandbox or config.sandbox,
@@ -359,6 +411,7 @@ class Runner:
     def close(self) -> None:
         if self._closed:
             return
+        self._distillation.close()
         for control in tuple(self._interaction_controls.values()):
             control.close("runner_closed")
         self._interaction_controls.clear()
@@ -395,6 +448,15 @@ class Runner:
         enable_validation: bool | None = None,
         max_validation_retries: int | None = None,
         skill_roots: list[str | Path] | None = None,
+        managed_skill_root: str | Path | None | object = _INHERIT_SKILLS,
+        skill_store: SkillStoreProtocol | None | object = _INHERIT_SKILLS,
+        skill_shadow_managed: bool | object = _INHERIT_SKILLS,
+        skill_limits: SkillStorageLimits | None | object = _INHERIT_SKILLS,
+        skill_write_validator: SkillWriteValidator | None | object = _INHERIT_SKILLS,
+        skill_authoring: bool | object = _INHERIT_SKILLS,
+        skill_authoring_risk: RiskLevel | object = _INHERIT_SKILLS,
+        skill_prompt_selector: Callable[[Sequence[SkillEntry]], Sequence[PromptSkill]] | None | object = _INHERIT_SKILLS,
+        skill_distillation: SkillDistillationConfig | None | object = _INHERIT_SKILLS,
         mcp_servers: dict[str, dict[str, Any]] | None = None,
         profile_root: str | Path | None = None,
         sandbox: SandboxConfig | None = None,
@@ -422,11 +484,28 @@ class Runner:
             if profile_root is not None
             else self.profile_root
         )
-        resolved_skill_roots = (
-            list(skill_roots)
-            if skill_roots is not None
-            else list(self._skill_provider.store.roots)
-        )
+        local_override = skill_roots is not None or managed_skill_root is not _INHERIT_SKILLS
+        selected_store = self._skill_store if skill_store is _INHERIT_SKILLS else skill_store
+        if local_override and skill_store is _INHERIT_SKILLS:
+            selected_store = None
+        if selected_store is None or type(selected_store) is SkillStore:
+            local = selected_store if type(selected_store) is SkillStore else (
+                self._skill_store if type(self._skill_store) is SkillStore else None)
+            skill_options = dict(
+                skill_roots=list(local.roots) if local else None,
+                managed_skill_root=local.managed_root if local else None,
+                skill_shadow_managed=local.shadow_managed if local else False,
+                skill_limits=local.limits if local and local._explicit_limits else None,
+                skill_write_validator=local.write_validator if local else None,
+            )
+        else:
+            skill_options = {"skill_store": selected_store}
+        if skill_roots is not None:
+            skill_options["skill_roots"] = list(skill_roots)
+        for key, value in (("managed_skill_root", managed_skill_root), ("skill_shadow_managed", skill_shadow_managed),
+                           ("skill_limits", skill_limits), ("skill_write_validator", skill_write_validator)):
+            if value is not _INHERIT_SKILLS:
+                skill_options[key] = value
         resolved_validator = validator
         if resolved_validator is None and self._runtime.enable_validation:
             resolved_validator = (
@@ -444,7 +523,11 @@ class Runner:
             provider=resolved_provider,
             capabilities=overlay_capabilities,
             validator=resolved_validator,
-            skill_roots=resolved_skill_roots,
+            **skill_options,
+            skill_authoring=self.skill_authoring if skill_authoring is _INHERIT_SKILLS else skill_authoring,
+            skill_authoring_risk=self.skill_authoring_risk if skill_authoring_risk is _INHERIT_SKILLS else skill_authoring_risk,
+            skill_prompt_selector=self.skill_prompt_selector if skill_prompt_selector is _INHERIT_SKILLS else skill_prompt_selector,
+            skill_distillation=self.skill_distillation if skill_distillation is _INHERIT_SKILLS else skill_distillation,
             mcp_servers=mcp_servers,
             profile_root=resolved_profile_root,
             sandbox=sandbox if sandbox is not None else self.sandbox.model_copy(deep=True),
@@ -467,6 +550,8 @@ class Runner:
             max_retained_runs=(self.max_retained_runs if max_retained_runs is _INHERIT_RETAINED_RUNS
                                else cast(int | None, max_retained_runs)),
         )
+        if skill_store is _INHERIT_SKILLS and managed_skill_root is _INHERIT_SKILLS:
+            derived._explicit_skill_target = self._explicit_skill_target
         try:
             derived.runtime.max_validation_retries = (
                 self._runtime.max_validation_retries
@@ -799,7 +884,7 @@ class Runner:
         bindings: list[CapabilityBinding] = []
         for capability_id in sorted(self._local_tool_binding_ids - excluded):
             entry = catalog.get_entry(capability_id)
-            if entry is None or entry.definition.kind != "tool":
+            if entry is None or entry.definition.kind not in {"tool", "skill"}:
                 continue
             bindings.append(CapabilityBinding(
                 definition=entry.definition,
@@ -1035,7 +1120,7 @@ class Runner:
         if not skill_names:
             return ()
         entries = visible_skills(self._skill_provider.store.list(), tuple(skill_names))
-        return tuple(dict.fromkeys(Path(entry.skill_dir).resolve() for entry in entries))
+        return tuple(dict.fromkeys(Path(entry.skill_dir).resolve() for entry in entries if Path(entry.skill_dir).is_dir()))
 
     def sandbox_status(self) -> dict[str, Any]:
         """Report docker sandbox availability and configuration."""
@@ -1074,19 +1159,38 @@ class Runner:
         return None if checkpoint is None else checkpoint.model_copy(deep=True)
 
     @property
-    def skill_store(self) -> SkillStore:
-        """The filesystem-backed store powering skill discovery and installation."""
+    def skill_store(self) -> SkillStoreProtocol:
+        """The unwrapped configured skill store, filesystem-backed by default."""
 
-        return self._skill_provider.store
+        return self._skill_store
+
+    async def distill_skills(
+        self, runs: RunResult | Sequence[RunResult], *, feedback: str | None = None,
+        extra_evidence: str | None = None, config: SkillDistillationConfig | None = None,
+        policy: SkillDistillationPolicy | None = None, force: bool = False,
+        provider: ChatProvider | None = None, save_root: str | Path | None = None,
+        store: MutableSkillStoreProtocol | None = None,
+    ) -> SkillDistillationResult:
+        """Distill one or more source runs using an independently recorded execution."""
+        self._ensure_open()
+        return await self._distillation.distill(runs, feedback=feedback, extra_evidence=extra_evidence,
+            config=config, policy=policy, force=force, provider=provider, save_root=save_root, store=store)
+
+    async def wait_for_distillations(self, *, timeout: float | None = None) -> tuple[SkillDistillationResult, ...]:
+        """Wait for currently scheduled distillations and drain completed results."""
+        self._ensure_open()
+        return await self._distillation.wait(timeout)
 
     def add_skill_root(self, root: str | Path) -> Path:
         """Add a directory to scan for skills, visible to skill.list/skill.view."""
 
         self._ensure_open()
+        if not isinstance(self._skill_store, SkillStore):
+            raise SkillStoreError("add_skill_root requires a local SkillStore.")
         candidate = Path(root)
-        existing = {Path(existing_root).resolve() for existing_root in self._skill_provider.store.roots}
+        existing = {Path(existing_root).resolve() for existing_root in self._skill_store.roots}
         if candidate.resolve() not in existing:
-            self._skill_provider.store.roots.append(candidate)
+            self._skill_store.roots.append(candidate)
         self._sync_skill_root_metadata()
         return candidate
 
@@ -1415,7 +1519,7 @@ class Runner:
                 store.discard_task(expired)
 
     def _sync_skill_root_metadata(self) -> None:
-        roots = [str(root) for root in self._skill_provider.store.roots]
+        roots = [str(root) for root in self._skill_store.roots]
         catalog = self._runtime.capability_catalog
         for capability_id in ("skill.list", "skill.view"):
             entry = catalog.get_entry(capability_id)
@@ -1620,6 +1724,8 @@ class Runner:
                         on_event=steering_on_event,
                         persistent=persistent,
                     )
+                    if not persistent:
+                        self._distillation.automatic(result)
                     return result
                 except ToolResultStorageFailure as exc:
                     raise self._storage_failure_error(
@@ -2316,6 +2422,7 @@ class Runner:
                         raise
                     try:
                         await publisher.finish(result)
+                        self._distillation.automatic(result)
                     finally:
                         if (result.status == "awaiting_review"
                                 and self._persistent_deliveries.get(delivery.run_id) is delivery):
@@ -2494,6 +2601,8 @@ class Runner:
                     on_started=retain,
                     persistent=persistent,
                 )
+                if not persistent and result is not None:
+                    self._distillation.automatic(result)
                 return result
 
     async def _resume_checkpoint(
@@ -3157,6 +3266,7 @@ def _create_runtime(
     max_steps: int = 888,
     dag_profile: str | AgentProfile = "dag_agent",
     skills_provider: SkillsCapabilityProvider | None = None,
+    skill_prompt_selector: Callable[[Sequence[SkillEntry]], Sequence[PromptSkill]] | None = None,
     profile_root: str | Path | None = None,
     planner_frontend: PlannerFrontend = "typed_spec",
     planner_skill: PlannerSkillSnapshot | None = None,
@@ -3196,7 +3306,7 @@ def _create_runtime(
         extra_system_prompt=extra_system_prompt,
         context_observability=context_observability,
         skill_prompt_resolver=_skill_prompt_resolver(
-            resolved_skills_provider.store
+            resolved_skills_provider.store, skill_prompt_selector
         ),
     )
 
@@ -3251,16 +3361,30 @@ def _tool_adapter(catalog, capability_ids: tuple[str, ...]) -> CapabilityToolAda
 
 
 def _skill_prompt_resolver(
-    store: SkillStore,
+    store: SkillStoreProtocol,
+    selector: Callable[[Sequence[SkillEntry]], Sequence[PromptSkill]] | None = None,
 ) -> Callable[[tuple[str, ...] | None], tuple[PromptSkill, ...]]:
     def resolve(names: tuple[str, ...] | None) -> tuple[PromptSkill, ...]:
-        return tuple(
-            PromptSkill(
-                name=entry.qualified_name,
-                description=entry.description,
-            )
-            for entry in visible_skills(store.list(), names)
-        )
+        entries = sorted(visible_skills(store.list(), names), key=lambda entry: entry.qualified_name)
+        if selector is not None:
+            selected = tuple(selector(tuple(entries)))
+            if not all(isinstance(skill, PromptSkill) for skill in selected):
+                raise TypeError("skill_prompt_selector must return PromptSkill entries.")
+            return selected
+        skills = []
+        for entry in entries:
+            formats = entry.metadata.get("formats", ())
+            if isinstance(formats, str):
+                formats = (formats,)
+            elif isinstance(formats, (list, tuple)):
+                formats = tuple(value for value in formats if isinstance(value, str))
+            else:
+                formats = ()
+            kind = entry.metadata.get("kind")
+            skills.append(PromptSkill(entry.qualified_name, entry.description,
+                kind=kind if isinstance(kind, str) else None, formats=formats,
+                ask_before_use=entry.metadata.get("ask_before_use") is True))
+        return tuple(skills)
 
     return resolve
 

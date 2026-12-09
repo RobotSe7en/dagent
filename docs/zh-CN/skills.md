@@ -135,3 +135,25 @@ uv run python -m examples.runtime_registration_and_skills
 
 内置 skill accessor capability ids 见 [Capabilities](capabilities.md)，skill root 配置见
 [Runner 和配置](runner-and-configuration.md)。
+
+## 检索、图片与原生模板
+
+0.11.7 之后的下一版本中，`skill.list` 除 `category` 外还接受可选 `query`、`kind`、
+`tags`（全部匹配）和正整数 `limit`。过滤限定在 Agent 可见的技能内，不传过滤条件时
+仍返回完整列表。可选路由元数据放在 frontmatter 中。
+
+`SkillView.as_payload()` 提供 `content_kind`（`text`、`image`、`binary`），以及可用的
+字节数、SHA-256 和媒体类型。SKILL.md 的字节数和摘要包含原始 frontmatter，`content`
+仍为正文。原生办公文件返回元数据；通过 `skill.view` 读取的栅格图片进入现有图片校验、
+存储、压缩和 checkpoint 管线。`SkillStore.read_bytes()` 提供有界二进制读取，
+`SkillStorageLimits` 可显式配置读写限额。未配置 limits 的 Store 保留既有大文本读取及
+默认 roots 行为。`SkillStoreProtocol` 支持自定义存储，`MutableSkillStoreProtocol`
+增加安装、删除及目录保存。
+
+参见[技能编写与后台沉淀](skill-distillation.md)，了解按需 `skill.save`、办公模板组织、
+写入校验、独立后台任务和宿主队列委派。
+
+自定义 Store 可选实现
+`search(*, query=None, kind=None, tags=None, limit=None, category=None)`，返回排序后的
+`SkillEntry`。访问工具先将结果限定在可见目录内，再应用请求的 limit；未实现该扩展时
+使用 SDK 确定性匹配。

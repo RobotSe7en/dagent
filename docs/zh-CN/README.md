@@ -35,6 +35,7 @@
   控制流、子图和循环。
 - [DAG 设计](dag-design.md)：在不执行 capability、也不创建 run 的前提下创建、修改、
   检查或解释类型化 DAG 候选。
+- [技能编写与后台沉淀](skill-distillation.md)：按需保存、独立后台任务与宿主队列委派。
 - [Skills](skills.md)：skill roots、managed installs、`SkillStore`、关联文件和
   agent 级 skill 可见性。
 - [结果、流式输出和 Review](results-streaming-review.md)：`RunResult`、

@@ -151,3 +151,31 @@ uv run python -m examples.runtime_registration_and_skills
 See [Capabilities](capabilities.md) for the built-in skill accessor capability
 ids, and [Runner and Configuration](runner-and-configuration.md) for skill root
 configuration.
+
+## Search, images and native templates
+
+In the next release after 0.11.7, `skill.list` accepts optional `query`, `kind`,
+`tags` (all required) and positive `limit` filters, in addition to `category`.
+Filters apply within the agent's visible skills. Omitting filters preserves the
+full listing. Optional search routing metadata lives in frontmatter.
+
+`SkillView.as_payload()` includes `content_kind` (`text`, `image`, `binary`),
+byte length, SHA-256 and media type when available. For SKILL.md the length and
+digest describe original bytes including frontmatter; `content` remains the body.
+Native office files return metadata instead of UTF-8 decode errors. Raster
+images viewed through `skill.view` enter the existing image admission, storage,
+compaction and checkpoint pipeline. `SkillStore.read_bytes()` provides bounded
+binary access; `SkillStorageLimits` can set explicit read and write limits.
+Stores without explicit limits retain existing large-text reads and default
+root discovery. `SkillStoreProtocol` supports custom stores;
+`MutableSkillStoreProtocol` adds install, delete and directory save.
+
+See [Skill authoring and background distillation](skill-distillation.md) for
+opt-in `skill.save`, office template organization, authoring validators,
+independent background runs and host queue delegation.
+
+Custom stores can optionally implement
+`search(*, query=None, kind=None, tags=None, limit=None, category=None)` returning
+ranked `SkillEntry` objects. The accessor restricts returned entries to the
+visible catalog before applying the requested limit. Without that extension,
+the SDK uses deterministic local matching.

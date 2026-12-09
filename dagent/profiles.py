@@ -13,6 +13,7 @@ BUILTIN_PROFILE_NAMES = frozenset({
     "dag_design",
     "validator_agent",
     "feedback_learner",
+    "skill_distiller",
 })
 
 
