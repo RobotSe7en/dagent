@@ -1,6 +1,8 @@
 # 版本说明
 
-## 未发布 — 技能编写与独立沉淀
+## 0.11.8：技能编写与独立沉淀
+
+使用 `pip install --upgrade 'dagent-ai==0.11.8'` 安装。技能编写与自动沉淀仍需显式配置开启。
 
 新增按需目录保存、自定义 Store、检索过滤、原生办公资源、技能图片预览和交互选项说明。
 内置 creator 元技能与 distiller profile 支持知识、流程及可复用模板。显式/批量沉淀与
@@ -13,10 +15,16 @@ Runner 保留自定义技能存储。来源文件导入遵循各原任务冻结�
 
 升级影响：skill.list/ui_select 定义扩展会使相关待审核 checkpoint 失效，需用旧 SDK
 完成或重新运行；二进制读取方改用 content_kind。既有 roots、文本读取和默认关闭的
-编写/沉淀行为保持不变。后台任务在进程内执行，短脚本退出前需等待。参见[迁移说明](migration.md)。
+编写/沉淀行为保持不变。后台任务在进程内执行，短脚本退出前需等待。
+参见[迁移说明](migration.md#0118)、离线
+[模板与保存示例](../../examples/skill_templates_and_save.py)及
+[后台沉淀示例](../../examples/skill_auto_distillation.py)。
 
-验证范围：技能保存、图片、checkpoint、后台上下文分离、本地 API 回归、完整 Python
-测试及两个离线示例。
+验证：完整 Python 套件（含 dev/MCP）2,949 项通过，两项需显式启用的真实 MiniMax
+测试跳过；技能、公开 SDK、文档、元数据和示例专项检查全部 147 项通过。保留全部
+136 项 0.11.7 公开导出，新增 19 项，包版本与锁文件一致。wheel/源码包构建、Twine
+元数据校验、内置资源及隔离安装 wheel 后的两个离线示例均通过。全部 128 项 Web 测试、
+生产构建、发布文档链接和 `git diff --check` 通过。未进行真实模型推理。
 
 
 ## 0.11.7：移除 structured output 能力拦截

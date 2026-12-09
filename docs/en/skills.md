@@ -154,7 +154,7 @@ configuration.
 
 ## Search, images and native templates
 
-In the next release after 0.11.7, `skill.list` accepts optional `query`, `kind`,
+Since 0.11.8, `skill.list` accepts optional `query`, `kind`,
 `tags` (all required) and positive `limit` filters, in addition to `category`.
 Filters apply within the agent's visible skills. Omitting filters preserves the
 full listing. Optional search routing metadata lives in frontmatter.

@@ -1,6 +1,9 @@
 # Release notes
 
-## Unreleased — skill authoring and independent distillation
+## 0.11.8 — skill authoring and independent distillation
+
+Install with `pip install --upgrade 'dagent-ai==0.11.8'`. Skill authoring and
+automatic distillation remain disabled unless explicitly configured.
 
 Adds opt-in skill directory saves, custom stores, search filters, binary office
 assets, visual skill previews and option descriptions. A bundled creator skill
@@ -19,10 +22,18 @@ Upgrade impact: expanded skill.list/ui_select schemas invalidate affected pendin
 review checkpoints; finish them on the old SDK or restart them. Binary view
 consumers should use content_kind. Other existing roots, text reads and default
 authoring/distillation behavior are preserved. Background work is in-process;
-short-lived scripts must await it. See [migration notes](migration.md).
+short-lived scripts must await it. See [migration notes](migration.md#0118)
+and the offline [template/save](../../examples/skill_templates_and_save.py) and
+[background distillation](../../examples/skill_auto_distillation.py) examples.
 
-Verification: targeted authoring, image, checkpoint, background/context separation
-and local API regressions, full Python tests, and two offline examples.
+Verification: the full Python suite with dev/MCP passed with 2,949 tests and
+two opt-in live MiniMax tests skipped. All 147 focused skill, public SDK,
+documentation, metadata and example checks passed. All 136 public 0.11.7 exports
+remain available, with 19 additions; package and lockfile versions match.
+Wheel/sdist builds, Twine metadata checks, bundled resources and both offline
+examples from an isolated wheel installation passed. All 128 Web tests, the
+production build, release-document links and `git diff --check` passed.
+No live model inference was run.
 
 
 ## 0.11.7 — structured-output requests without capability gating

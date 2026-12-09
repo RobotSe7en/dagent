@@ -3,7 +3,13 @@
 dagent has released public SDK contracts. This page records user-facing changes
 that may require action when upgrading.
 
-## Unreleased: skill authoring and distillation (after 0.11.7)
+## Current Release Line
+
+The current package version is `0.11.8`.
+
+## 0.11.8
+
+Upgrade from 0.11.7 with `pip install --upgrade 'dagent-ai==0.11.8'`.
 
 - `skill.list` gains optional filters; `tool.ui_select` options gain optional
   descriptions. These change capability definitions. Finish pending review runs
@@ -25,10 +31,6 @@ that may require action when upgrading.
 
 See [the guide](skill-distillation.md) and the offline examples before enabling.
 
-
-## Current Release Line
-
-The current package version is `0.11.7`.
 
 ## 0.11.7
 

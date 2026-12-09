@@ -1,6 +1,6 @@
 # Skill authoring and background distillation
 
-These APIs are available in the next release after 0.11.7. Skill authoring and
+These APIs are available since 0.11.8. Skill authoring and
 background distillation are disabled by default. They use the existing file
 and skill tools; they add no Enterprise service dependency.
 

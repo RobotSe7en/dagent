@@ -209,7 +209,7 @@ Hosts never assemble provider messages or fabricate tool results. See
 
 ## Option descriptions
 
-In the next release after 0.11.7, `UserInteractionOption` accepts optional
+Since 0.11.8, `UserInteractionOption` accepts optional
 `description` text for a secondary option summary. `None` is omitted from
 serialized requests; existing `id` and `label` usage is unchanged. This supports
 choices such as document templates while keeping presentation in the host.

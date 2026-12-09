@@ -177,6 +177,6 @@ ACK 前保存必需资源。宿主无需拼接 provider 消息或伪造工具结
 
 ## 选项说明
 
-0.11.7 之后的下一版本中，`UserInteractionOption` 可传可选 `description` 作为选项的
+自 0.11.8 起，`UserInteractionOption` 可传可选 `description` 作为选项的
 补充说明。值为 `None` 时序列化省略该字段，已有 `id`、`label` 用法保持有效。
 这可用于办公模板等选择场景，具体展示由宿主负责。

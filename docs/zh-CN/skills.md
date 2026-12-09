@@ -138,7 +138,7 @@ uv run python -m examples.runtime_registration_and_skills
 
 ## 检索、图片与原生模板
 
-0.11.7 之后的下一版本中，`skill.list` 除 `category` 外还接受可选 `query`、`kind`、
+自 0.11.8 起，`skill.list` 除 `category` 外还接受可选 `query`、`kind`、
 `tags`（全部匹配）和正整数 `limit`。过滤限定在 Agent 可见的技能内，不传过滤条件时
 仍返回完整列表。可选路由元数据放在 frontmatter 中。
 
